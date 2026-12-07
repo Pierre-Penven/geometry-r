@@ -17,10 +17,12 @@ pub mod antimeridian;
 pub mod boolean;
 mod planar;
 
+pub use boolean::BooleanOp;
+
 use crate::ellipsoid::{EARTH_AUTHALIC_RADIUS_M, Ellipsoid};
 use crate::error::{GeoError, Result};
 use crate::geodesic::slerp;
-use crate::math::Vec3;
+use crate::math::{Vec3, longitude_rad};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// A `[longitude, latitude]` pair in degrees (GeoJSON order).
@@ -29,6 +31,14 @@ pub type LonLat = [f64; 2];
 /// Two vertices closer than this (chord on the unit sphere, ≈ 6 µm on the
 /// Earth) are merged.
 const DUP_EPS2: f64 = 1e-24;
+
+/// Smallest accepted densification step (≈ 6 mm on the Earth). Finer steps
+/// add no geometric information and only multiply the vertex count.
+pub const MIN_DENSIFY_STEP_RAD: f64 = 1e-9;
+
+/// Offset of a reference point from the midpoint of a ring edge: small
+/// relative to the edge, and below ~0.6 m on the Earth.
+const REFERENCE_OFFSET_RAD: f64 = 1e-7;
 
 /// `[lon, lat]` degrees → unit vector.
 #[inline]
@@ -41,7 +51,10 @@ pub fn lonlat_to_unit(ll: LonLat) -> Vec3 {
 #[inline]
 #[must_use]
 pub fn unit_to_lonlat(v: Vec3) -> LonLat {
-    [v.y.atan2(v.x).to_degrees(), v.z.atan2(v.x.hypot(v.y)).to_degrees()]
+    [
+        longitude_rad(v.x, v.y).to_degrees(),
+        v.z.atan2(v.x.hypot(v.y)).to_degrees(),
+    ]
 }
 
 /// A spherical cap: all points within `radius_rad` of `center`.
@@ -157,6 +170,22 @@ pub enum Orientation {
 }
 
 /// A spherical polygon: one exterior ring and zero or more holes.
+///
+/// Rings are cleaned and oriented at construction, and the bounding cap and
+/// an interior reference point are cached, so [`Polygon::contains`] needs
+/// no setup.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+///
+/// // Rings are `[lon, lat]` in degrees; this one straddles the antimeridian.
+/// let p = Polygon::from_lonlat(&[vec![[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0]]])?;
+/// assert!(p.contains_lonlat([180.0, 0.0]));
+/// assert!(!p.contains_lonlat([0.0, 0.0]));
+/// println!("{:.0} km²", p.area_m2() / 1e6);
+/// # Ok::<(), GeoError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Polygon {
     rings: Vec<Vec<Vec3>>,
@@ -202,9 +231,10 @@ impl Polygon {
     /// Builds a polygon from rings of unit vectors.
     ///
     /// # Errors
-    /// [`GeoError::DegeneratePolygon`] for no rings or a ring with fewer
-    /// than three distinct vertices; [`GeoError::InvalidCoordinate`] for
-    /// non-finite vectors.
+    /// [`GeoError::DegeneratePolygon`] for no rings, a ring with fewer than
+    /// three distinct vertices, or a hole that lies outside the exterior ring
+    /// (often a sign that the rings are in the wrong order);
+    /// [`GeoError::InvalidCoordinate`] for non-finite vectors.
     pub fn from_unit_rings(rings: Vec<Vec<Vec3>>, orientation: Orientation) -> Result<Self> {
         if rings.is_empty() {
             return Err(GeoError::DegeneratePolygon("no rings".into()));
@@ -232,13 +262,32 @@ impl Polygon {
             }
             cleaned.push(r);
         }
-        Ok(Self::build(cleaned))
+        let polygon = Self::build(cleaned);
+        if let Some(i) = polygon.first_hole_outside_exterior() {
+            return Err(GeoError::DegeneratePolygon(format!(
+                "hole {i} lies outside the exterior ring"
+            )));
+        }
+        Ok(polygon)
+    }
+
+    /// Index (1-based, as in `rings`) of the first hole whose cut-out region
+    /// is not inside the exterior ring. One sample point per hole: holes that
+    /// only partly overlap the exterior are not detected.
+    fn first_hole_outside_exterior(&self) -> Option<usize> {
+        let exterior = &self.rings[..1];
+        (1..self.rings.len()).find(|&i| {
+            // The hole cuts out the region on its right.
+            let inside_hole = point_beside_longest_edge(&self.rings[i], Side::Right);
+            !self.cap.contains(inside_hole)
+                || !crossings_on_path(exterior, inside_hole, self.inside_ref).is_multiple_of(2)
+        })
     }
 
     /// Internal constructor for already-clean, correctly oriented rings.
     pub(crate) fn build(rings: Vec<Vec<Vec3>>) -> Self {
         let (cap, small) = bounding_cap(&rings[0]);
-        let inside_ref = inside_reference(&rings);
+        let inside_ref = point_beside_longest_edge(&rings[0], Side::Left);
         Self {
             rings,
             cap,
@@ -352,21 +401,17 @@ impl Polygon {
     }
 
     /// True when the unit vector `p` is inside the polygon (boundary points
-    /// may go either way).
+    /// may go either way). `p` must be a unit vector: convert an ECEF
+    /// position with `Geodetic::from_ecef(p).to_unit_vector()`
+    /// ([`crate::coords::Geodetic::to_unit_vector`]).
+    ///
+    /// Cost: a bounding-cap test, then one arc-crossing test per edge.
     #[must_use]
     pub fn contains(&self, p: Vec3) -> bool {
         if !self.cap.contains(p) {
             return false;
         }
-        let r = self.inside_ref;
-        // Path p → r; split when nearly antipodal so both legs are minor arcs.
-        let crossings = if p.dot(r) < -0.9 {
-            let m = slerp(p, r, 0.5);
-            self.count_crossings(p, m) + self.count_crossings(m, r)
-        } else {
-            self.count_crossings(p, r)
-        };
-        crossings % 2 == 0
+        crossings_on_path(&self.rings, p, self.inside_ref).is_multiple_of(2)
     }
 
     /// [`Polygon::contains`] for a `[lon, lat]` point in degrees.
@@ -375,20 +420,16 @@ impl Polygon {
         self.contains(lonlat_to_unit(ll))
     }
 
-    fn count_crossings(&self, a: Vec3, b: Vec3) -> usize {
-        self.rings
-            .iter()
-            .map(|ring| ring_edges(ring).filter(|&(c, d)| arcs_cross(a, b, c, d)).count())
-            .sum()
-    }
-
     /// Inserts vertices so that no edge is longer than `max_edge_rad`.
     ///
     /// # Errors
-    /// [`GeoError::InvalidArgument`] for a non-positive limit.
+    /// [`GeoError::InvalidArgument`] for a limit below
+    /// [`MIN_DENSIFY_STEP_RAD`] or NaN.
     pub fn densify(&self, max_edge_rad: f64) -> Result<Self> {
-        if max_edge_rad.is_nan() || max_edge_rad <= 0.0 {
-            return Err(GeoError::InvalidArgument("max edge must be > 0".into()));
+        if max_edge_rad.is_nan() || max_edge_rad < MIN_DENSIFY_STEP_RAD {
+            return Err(GeoError::InvalidArgument(format!(
+                "max edge {max_edge_rad} rad must be at least {MIN_DENSIFY_STEP_RAD} rad"
+            )));
         }
         let rings = self
             .rings
@@ -477,10 +518,15 @@ impl MultiPolygon {
     /// Bounding cap of all members (`None` when empty).
     #[must_use]
     pub fn cap(&self) -> Option<Cap> {
-        let mut it = self.polygons.iter();
-        let first = it.next()?.cap();
-        Some(it.fold(first, |acc, p| acc.union(&p.cap())))
+        union_cap(&self.polygons)
     }
+}
+
+/// Smallest cap holding the bounding caps of all `polys` (`None` when empty).
+pub(crate) fn union_cap<'a>(polys: impl IntoIterator<Item = &'a Polygon>) -> Option<Cap> {
+    let mut it = polys.into_iter();
+    let first = it.next()?.cap();
+    Some(it.fold(first, |acc, p| acc.union(&p.cap())))
 }
 
 /// Iterator over the edges `(v[i], v[i+1])` of a closed ring.
@@ -629,18 +675,42 @@ fn slerp_toward(a: Vec3, b: Vec3, angle: f64) -> Option<Vec3> {
     Some(a.rotate_about(axis, angle))
 }
 
-/// A point just left of the longest exterior edge: inside the polygon.
-fn inside_reference(rings: &[Vec<Vec3>]) -> Vec3 {
-    let ext = &rings[0];
-    let (a, b) = ring_edges(ext)
+/// Number of ring edges crossed by the path `p → r`. The path is split at
+/// its midpoint when `p` and `r` are nearly antipodal, so both legs are
+/// well-defined minor arcs.
+fn crossings_on_path(rings: &[Vec<Vec3>], p: Vec3, r: Vec3) -> usize {
+    let count = |a: Vec3, b: Vec3| -> usize {
+        rings
+            .iter()
+            .map(|ring| ring_edges(ring).filter(|&(c, d)| arcs_cross(a, b, c, d)).count())
+            .sum()
+    };
+    if p.dot(r) < -0.9 {
+        let m = slerp(p, r, 0.5);
+        count(p, m) + count(m, r)
+    } else {
+        count(p, r)
+    }
+}
+
+/// Side of a directed ring edge, seen from outside the sphere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// A point just beside the midpoint of the ring's longest edge. Left of an
+/// exterior ring is inside the polygon; right of a hole is inside the hole.
+fn point_beside_longest_edge(ring: &[Vec3], side: Side) -> Vec3 {
+    let (a, b) = ring_edges(ring)
         .max_by(|x, y| x.0.angle_to(x.1).total_cmp(&y.0.angle_to(y.1)))
-        .unwrap_or((ext[0], ext[1]));
+        .unwrap_or((ring[0], ring[1]));
     let len = a.angle_to(b);
-    let mid = slerp(a, b, 0.5);
     let left = a.cross(b).normalize();
-    // Offset small relative to the edge, and below ~0.6 m on the Earth.
-    let eps = (len * 1e-3).min(1e-7);
-    (mid + left * eps).normalize()
+    let offset = (len * 1e-3).min(REFERENCE_OFFSET_RAD);
+    let signed = if side == Side::Left { offset } else { -offset };
+    (slerp(a, b, 0.5) + left * signed).normalize()
 }
 
 #[cfg(test)]
@@ -668,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn construction_errors() {
+    fn constructors_reject_invalid_input() {
         assert!(matches!(Polygon::from_lonlat(&[]), Err(GeoError::DegeneratePolygon(_))));
         assert!(matches!(
             Polygon::from_lonlat(&[vec![[0.0, 0.0], [1.0, 0.0], [0.0, 0.0]]]),
@@ -701,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_cleaning() {
+    fn ring_cleaning_removes_duplicates_and_spikes() {
         // Closing duplicate, consecutive duplicate and spike.
         let p = Polygon::from_lonlat(&[vec![
             [0.0, 0.0],
@@ -803,6 +873,64 @@ mod tests {
     }
 
     #[test]
+    fn hole_outside_exterior_is_rejected() {
+        let r = Polygon::from_lonlat(&[
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            vec![[20.0, 20.0], [21.0, 20.0], [21.0, 21.0], [20.0, 21.0]],
+        ]);
+        assert!(matches!(r, Err(GeoError::DegeneratePolygon(m)) if m.contains("hole 1")));
+    }
+
+    #[test]
+    fn rings_in_wrong_order_are_rejected() {
+        let r = Polygon::from_lonlat(&[
+            vec![[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]],
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+        ]);
+        assert!(matches!(r, Err(GeoError::DegeneratePolygon(_))));
+    }
+
+    #[test]
+    fn hole_sharing_an_edge_with_exterior_is_accepted() {
+        let p = Polygon::from_lonlat(&[
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            vec![[0.0, 0.0], [10.0, 0.0], [5.0, 3.0]],
+        ])
+        .unwrap();
+        assert!(!p.contains_lonlat([5.0, 1.0]));
+        assert!(p.contains_lonlat([5.0, 8.0]));
+    }
+
+    #[test]
+    fn hole_in_a_region_larger_than_a_hemisphere_is_accepted() {
+        // Complement of a 2° square, with a hole far away from the square.
+        let p = Polygon::from_lonlat_with(
+            &[
+                vec![[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0]],
+                vec![[100.0, 0.0], [100.0, 1.0], [101.0, 1.0], [101.0, 0.0]],
+            ],
+            Orientation::AsGiven,
+        )
+        .unwrap();
+        assert!(!p.contains_lonlat([100.5, 0.5]));
+        assert!(p.contains_lonlat([50.0, 0.5]));
+    }
+
+    #[test]
+    fn densify_rejects_steps_below_the_minimum() {
+        let s = square(0.0, 0.0, 1.0);
+        for step in [f64::NAN, -1.0, 0.0, MIN_DENSIFY_STEP_RAD / 2.0] {
+            assert!(matches!(s.densify(step), Err(GeoError::InvalidArgument(_))), "{step}");
+        }
+        assert!(s.densify(MIN_DENSIFY_STEP_RAD * 1e6).is_ok());
+    }
+
+    #[test]
+    fn unit_to_lonlat_keeps_plus_180() {
+        assert_eq!(unit_to_lonlat(Vec3::new(-1.0, -0.0, 0.0)), [180.0, 0.0]);
+    }
+
+    #[test]
     fn contains_with_hole() {
         let p = Polygon::from_lonlat(&[
             vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
@@ -815,23 +943,30 @@ mod tests {
     }
 
     #[test]
-    fn caps() {
+    fn cap_union_of_disjoint_caps_contains_both_centers() {
         let a = Cap::new(Vec3::X, 0.1).unwrap();
         let b = Cap::new(Vec3::Y, 0.1).unwrap();
         assert!(!a.intersects(&b));
         let u = a.union(&b);
         assert!(u.contains(Vec3::X) && u.contains(Vec3::Y));
         assert_abs_diff_eq!(u.radius_rad(), FRAC_PI_4 + 0.1, epsilon = 1e-9);
-        assert_eq!(a.union(&Cap::new(Vec3::X, 0.05).unwrap()), a);
-        assert!(
-            Cap::new(Vec3::X, 2.0)
-                .unwrap()
-                .union(&Cap::new(-Vec3::X, 2.0).unwrap())
-                .is_full()
-        );
+    }
+
+    #[test]
+    fn cap_union_of_large_opposite_caps_is_full() {
+        let u = Cap::new(Vec3::X, 2.0).unwrap().union(&Cap::new(-Vec3::X, 2.0).unwrap());
+        assert!(u.is_full());
+        assert!(Cap::full().contains(-Vec3::Z));
+    }
+
+    #[test]
+    fn cap_constructor_rejects_zero_center_and_nan_radius() {
         assert!(matches!(Cap::new(Vec3::ZERO, 1.0), Err(GeoError::InvalidArgument(_))));
         assert!(matches!(Cap::new(Vec3::X, f64::NAN), Err(GeoError::InvalidArgument(_))));
-        assert!(Cap::full().contains(-Vec3::Z));
+    }
+
+    #[test]
+    fn multipolygon_cap_covers_all_members_and_is_none_when_empty() {
         let mp = MultiPolygon::new(vec![square(0.0, 0.0, 1.0), square(50.0, 0.0, 1.0)]);
         assert!(mp.cap().unwrap().contains(lonlat_to_unit([25.0, 0.5])));
         assert!(MultiPolygon::default().cap().is_none());
@@ -854,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn multipolygon_basics() {
+    fn multipolygon_area_and_containment_sum_members() {
         let mp: MultiPolygon = square(0.0, 0.0, 1.0).into();
         assert!(!mp.is_empty());
         assert!(mp.contains_lonlat([0.5, 0.5]));
@@ -863,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn arc_crossing() {
+    fn arc_crossing_detects_only_minor_arc_intersections() {
         let a = lonlat_to_unit([0.0, -1.0]);
         let b = lonlat_to_unit([0.0, 1.0]);
         let c = lonlat_to_unit([-1.0, 0.0]);

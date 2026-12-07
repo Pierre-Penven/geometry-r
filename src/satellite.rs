@@ -22,6 +22,20 @@ pub enum NadirReference {
 /// to nadir (antenna boresight of a nadir-pointing payload), `+X` roughly
 /// along the velocity, and `+Y` completes the right-handed triad (towards
 /// the negative orbit normal), i.e. the classic LVLH / roll-pitch-yaw axes.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+/// use geometry_r::satellite::NadirReference;
+///
+/// let frame = SatelliteFrame::geo_nadir(geo_satellite_position(13f64.to_radians()), NadirReference::Geocentric)?;
+/// let paris = Geodetic::from_degrees(48.85, 2.35, 0.0)?;
+/// let scan = frame.scan_angles(paris.to_ecef())?;
+/// assert!(scan.v < 0.0, "body +Y points south, so a northern target has v < 0");
+/// let back = frame.scan_to_ground(&scan)?;
+/// assert!((back.lat_deg() - 48.85).abs() < 1e-6);
+/// # Ok::<(), GeoError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SatelliteFrame {
     /// Platform position in ECEF (metres).
@@ -35,8 +49,14 @@ impl SatelliteFrame {
     /// re-orthonormalised (Z kept, X made orthogonal to it).
     ///
     /// # Errors
-    /// [`GeoError::InvalidArgument`] if the axes are degenerate or parallel.
+    /// [`GeoError::InvalidArgument`] if the position is not finite, or the
+    /// axes are degenerate or parallel.
     pub fn from_axes(position: Ecef, x_axis: Vec3, z_axis: Vec3) -> Result<Self> {
+        if !position.is_finite() {
+            return Err(GeoError::InvalidArgument(format!(
+                "position {position:?} is not finite"
+            )));
+        }
         let z = z_axis
             .try_normalize()
             .ok_or_else(|| GeoError::InvalidArgument("zero z axis".into()))?;
@@ -58,14 +78,14 @@ impl SatelliteFrame {
     /// `Z = nadir`, `Y = −(r × v)` (negative orbit normal), `X = Y × Z`.
     ///
     /// # Errors
-    /// [`GeoError::InvalidArgument`] if the position is zero or the velocity
-    /// is parallel to it.
+    /// [`GeoError::InvalidArgument`] if the position is zero or not finite,
+    /// or the velocity is parallel to it or not finite.
     pub fn lvlh(position: Ecef, velocity: Vec3, nadir: NadirReference) -> Result<Self> {
         let z = nadir_direction(position, nadir)?;
         let h = position.cross(velocity);
         let y = (-h)
             .try_normalize()
-            .ok_or_else(|| GeoError::InvalidArgument("velocity parallel to position".into()))?;
+            .ok_or_else(|| GeoError::InvalidArgument("velocity parallel to position or not finite".into()))?;
         // Re-orthogonalise Y against Z. Y is exactly orthogonal to the radial
         // direction and the geodetic nadir is within 0.2° of it, so the
         // projection never vanishes.
@@ -179,6 +199,21 @@ impl SatelliteFrame {
 
 /// A body-frame pointing direction expressed in the usual antenna
 /// conventions. All three are views of the same unit vector `d`.
+///
+/// Build values with the constructors, which keep the fields consistent;
+/// [`ScanAngles::direction`] reads θ and φ only.
+///
+/// # Examples
+/// ```
+/// use geometry_r::satellite::ScanAngles;
+///
+/// let s = ScanAngles::from_theta_phi(0.1, 2.0);
+/// let same = ScanAngles::from_uv(s.u, s.v)?;
+/// assert!((same.theta_rad - 0.1).abs() < 1e-12);
+/// let tilted = ScanAngles::from_tilts(s.tilt_x_rad, s.tilt_y_rad)?;
+/// assert!((tilted.direction().dot(s.direction()) - 1.0).abs() < 1e-12);
+/// # Ok::<(), geometry_r::error::GeoError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScanAngles {
     /// Off-boresight angle θ = angle between `d` and `+Z`, `[0, π]`.
@@ -197,6 +232,10 @@ pub struct ScanAngles {
 
 impl ScanAngles {
     /// Computes every convention from a body direction (need not be unit).
+    ///
+    /// A zero or non-finite direction yields NaN fields; use
+    /// [`SatelliteFrame::direction_to`], which rejects them, when the
+    /// direction comes from positions.
     #[must_use]
     pub fn from_direction(d: Vec3) -> Self {
         let d = d.normalize();
@@ -251,10 +290,11 @@ impl ScanAngles {
     }
 }
 
-/// Unit nadir direction of a platform.
+/// Unit nadir direction of a platform. The geodetic nadir uses the WGS-84
+/// normal.
 ///
 /// # Errors
-/// [`GeoError::InvalidArgument`] for a zero position.
+/// [`GeoError::InvalidArgument`] for a zero or non-finite position.
 pub fn nadir_direction(position: Ecef, nadir: NadirReference) -> Result<Vec3> {
     let n = match nadir {
         NadirReference::Geocentric => -position,
@@ -264,7 +304,7 @@ pub fn nadir_direction(position: Ecef, nadir: NadirReference) -> Result<Vec3> {
         }
     };
     n.try_normalize()
-        .ok_or_else(|| GeoError::InvalidArgument("zero position".into()))
+        .ok_or_else(|| GeoError::InvalidArgument(format!("position {position:?} is zero or not finite")))
 }
 
 /// ECEF position of a geostationary satellite at the given longitude
@@ -341,7 +381,7 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     #[test]
-    fn geo_frame_axes() {
+    fn geo_frame_axes_point_east_south_and_nadir() {
         let f = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric).unwrap();
         assert_abs_diff_eq!(f.z_axis().x, -1.0, epsilon = 1e-12); // nadir
         assert_abs_diff_eq!(f.x_axis().y, 1.0, epsilon = 1e-12); // east
@@ -349,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_errors() {
+    fn frames_reject_degenerate_axes() {
         assert!(matches!(
             SatelliteFrame::lvlh(Vec3::ZERO, Vec3::X, NadirReference::Geocentric),
             Err(GeoError::InvalidArgument(_))
@@ -368,6 +408,27 @@ mod tests {
         ));
         let f = SatelliteFrame::from_axes(Vec3::X, Vec3::Y, Vec3::Z).unwrap();
         assert!(matches!(f.direction_to(Vec3::X), Err(GeoError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn frames_reject_non_finite_positions_and_velocities() {
+        let nan = Vec3::new(f64::NAN, 0.0, 0.0);
+        assert!(matches!(
+            SatelliteFrame::from_axes(nan, Vec3::Y, Vec3::Z),
+            Err(GeoError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            SatelliteFrame::lvlh(nan, Vec3::Y, NadirReference::Geocentric),
+            Err(GeoError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            SatelliteFrame::lvlh(Vec3::X * 7e6, nan, NadirReference::Geodetic),
+            Err(GeoError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            SatelliteFrame::geo_nadir(Vec3::new(f64::INFINITY, 0.0, 0.0), NadirReference::Geocentric),
+            Err(GeoError::InvalidArgument(_))
+        ));
     }
 
     #[test]
@@ -411,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn attitude_bias() {
+    fn attitude_bias_rotates_body_axes_by_given_angles() {
         let f = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric).unwrap();
         let rolled = f.with_attitude(0.01, 0.0, 0.0);
         // Rolling about X tilts boresight (Z) by 0.01 rad.
@@ -438,7 +499,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_form_relations() {
+    fn closed_form_nadir_elevation_relations_are_consistent() {
         let r = GEO_RADIUS_M;
         let re = EARTH_MEAN_RADIUS_M;
         let eta = nadir_angle_for_elevation(r, re, 0.0);

@@ -300,6 +300,7 @@ impl Mat3 {
 /// after `steps` halvings (so within `(hi − lo) / 2^steps` of the boundary).
 ///
 /// The predicate is assumed monotone (true then false) on `[lo, hi]`.
+#[must_use]
 pub fn bisect_last_true<P: FnMut(f64) -> bool>(mut lo: f64, mut hi: f64, steps: usize, mut pred: P) -> f64 {
     for _ in 0..steps {
         let mid = 0.5 * (lo + hi);
@@ -319,6 +320,23 @@ pub fn bisect_steps_for(width: f64, tol: f64) -> usize {
         0
     } else {
         (width / tol).log2().ceil() as usize
+    }
+}
+
+/// Longitude in radians, in `(-π, π]`, of the direction whose equatorial
+/// components are `(x, y)`.
+///
+/// Same as `y.atan2(x)` except that the `-π` that `atan2` returns for
+/// `y = -0.0, x < 0` is mapped to `+π`, so the documented longitude range
+/// holds everywhere.
+#[inline]
+#[must_use]
+pub fn longitude_rad(x: f64, y: f64) -> f64 {
+    let lon = y.atan2(x);
+    if lon == -std::f64::consts::PI {
+        std::f64::consts::PI
+    } else {
+        lon
     }
 }
 
@@ -380,7 +398,7 @@ mod tests {
     use std::f64::consts::{FRAC_PI_2, PI};
 
     #[test]
-    fn cross_and_dot() {
+    fn cross_dot_and_norm_match_hand_values() {
         assert_eq!(Vec3::X.cross(Vec3::Y), Vec3::Z);
         assert_eq!(Vec3::X.dot(Vec3::Y), 0.0);
         assert_abs_diff_eq!(Vec3::new(3.0, 4.0, 0.0).norm(), 5.0);
@@ -411,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn rotations() {
+    fn rotation_matrices_turn_axes_by_the_given_angle() {
         let r = Mat3::rot_z(FRAC_PI_2);
         let v = r.mul_vec(Vec3::X);
         assert_abs_diff_eq!(v.y, 1.0, epsilon = 1e-15);
@@ -427,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapping() {
+    fn angle_wrapping_maps_into_documented_ranges() {
         assert_abs_diff_eq!(wrap_pi(3.0 * PI), PI, epsilon = 1e-12);
         assert_abs_diff_eq!(wrap_pi(-PI), PI, epsilon = 1e-12);
         assert_abs_diff_eq!(wrap_two_pi(-0.5), 2.0 * PI - 0.5, epsilon = 1e-12);
@@ -471,6 +489,19 @@ mod tests {
         assert_eq!(wrap_lon_delta_deg(-190.0), 170.0);
         assert_eq!(wrap_lon_delta_deg(0.0), 0.0);
         assert_eq!(wrap_lon_delta_deg(540.0), 180.0);
+    }
+
+    #[test]
+    fn longitude_rad_maps_negative_zero_half_turn_to_plus_pi() {
+        assert_eq!(longitude_rad(-1.0, -0.0), PI);
+        assert_eq!(longitude_rad(-1.0, 0.0), PI);
+    }
+
+    #[test]
+    fn longitude_rad_matches_atan2_elsewhere() {
+        assert_eq!(longitude_rad(1.0, 0.0), 0.0);
+        assert_abs_diff_eq!(longitude_rad(0.0, 1.0), FRAC_PI_2);
+        assert_abs_diff_eq!(longitude_rad(-1.0, -1.0), -0.75 * PI);
     }
 
     #[test]

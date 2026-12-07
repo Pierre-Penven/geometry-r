@@ -3,7 +3,7 @@
 //! bounding boxes.
 
 use super::planar::{Contour, orient_shape, push_window_offset};
-use super::{LonLat, Polygon, lonlat_to_unit, ring_edges, unit_to_lonlat};
+use super::{LonLat, MIN_DENSIFY_STEP_RAD, Polygon, lonlat_to_unit, ring_edges, unit_to_lonlat};
 use crate::math::{Vec3, wrap_lon_deg_closed, wrap_lon_delta_deg};
 use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
 use i_overlay::float::single::SingleFloatOverlay;
@@ -92,15 +92,17 @@ fn close(mut r: Vec<LonLat>) -> Vec<LonLat> {
 ///   a planar clip whose snapping error is below 1e-6° (≈ 10 cm).
 ///
 /// `max_edge_deg` densifies edges first so that great-circle edges render
-/// faithfully in lon/lat viewers.
+/// faithfully in lon/lat viewers. A step that is not positive (or NaN) means
+/// no densification; positive steps below [`MIN_DENSIFY_STEP_RAD`] are raised
+/// to it.
 #[must_use]
 pub fn to_rfc7946(poly: &Polygon, max_edge_deg: Option<f64>) -> Vec<LonLatPolygon> {
     let densified;
     let poly = match max_edge_deg.filter(|d| *d > 0.0) {
         Some(d) => {
             densified = poly
-                .densify(d.to_radians())
-                .expect("positive densification step is valid");
+                .densify(d.to_radians().max(MIN_DENSIFY_STEP_RAD))
+                .expect("a step of at least MIN_DENSIFY_STEP_RAD is valid");
             &densified
         }
         None => poly,
@@ -431,14 +433,26 @@ mod tests {
     }
 
     #[test]
-    fn densify_output() {
+    fn densify_option_adds_vertices() {
         let p = rect(0.0, 0.0, 10.0, 10.0);
         let out = to_rfc7946(&p, Some(1.0));
         assert!(out[0][0].len() > 40);
     }
 
     #[test]
-    fn bounding_boxes() {
+    fn densify_step_below_minimum_is_raised_not_rejected() {
+        let p = rect(0.0, 0.0, 1e-6, 1e-6);
+        let out = to_rfc7946(&p, Some(f64::MIN_POSITIVE));
+        assert_eq!(out.len(), 1);
+        assert!(out[0][0].len() > 5);
+        // Non-positive or NaN steps mean "no densification".
+        for step in [0.0, -1.0, f64::NAN] {
+            assert_eq!(to_rfc7946(&p, Some(step))[0][0].len(), 5);
+        }
+    }
+
+    #[test]
+    fn bounding_box_handles_antimeridian_pole_and_plain_cases() {
         let b = bounding_box(&rect(170.0, -10.0, -170.0, 10.0));
         assert!(b.crosses_antimeridian());
         assert_abs_diff_eq!(b.west, 170.0, epsilon = 1e-9);
@@ -476,6 +490,16 @@ mod tests {
         let b = bounding_box(&rect(0.0, 0.0, 10.0, 10.0));
         assert_eq!(b.south, 0.0);
         assert!(b.north > 10.0);
+    }
+
+    #[test]
+    fn arc_lat_range_of_arc_without_a_plane_uses_its_endpoints() {
+        // Coincident or antipodal endpoints define no great-circle plane.
+        let a = lonlat_to_unit([10.0, 20.0]);
+        assert_eq!(arc_lat_range(a, a), (20.0, 20.0));
+        let (lo, hi) = arc_lat_range(a, -a);
+        assert_abs_diff_eq!(lo, -20.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(hi, 20.0, epsilon = 1e-12);
     }
 
     #[test]

@@ -1,8 +1,22 @@
 //! Batch APIs: one call for many points, reusing precomputed frames.
 //!
-//! The `*_into` variants write into caller-provided buffers and never
-//! allocate. With the `parallel` feature, `par_*` variants spread the work
-//! over all cores with rayon.
+//! * `*_batch` functions (and [`points_in_beam`]) return a new `Vec`.
+//! * `*_into` functions write into a caller-provided buffer of the same
+//!   length and never allocate, so a buffer can be reused across epochs.
+//! * With the `parallel` feature, `par` holds rayon versions of the
+//!   `*_batch` functions.
+//!
+//! ```
+//! use geometry_r::batch::look_angles_into;
+//! use geometry_r::prelude::*;
+//!
+//! let frame = LocalFrame::new(&Geodetic::from_degrees(45.0, 0.0, 0.0)?);
+//! let sats: Vec<Ecef> = (0..4).map(|i| geo_satellite_position(f64::from(i) * 0.1)).collect();
+//! let mut out = vec![LookAngles { azimuth_rad: 0.0, elevation_rad: 0.0, range_m: 0.0 }; sats.len()];
+//! look_angles_into(&frame, &sats, &mut out)?; // reuse `out` for the next epoch
+//! assert!(out.iter().all(|l| l.elevation_rad > 0.0));
+//! # Ok::<(), GeoError>(())
+//! ```
 
 use crate::coords::{Ecef, Geodetic, LocalFrame, LookAngles, ecef_to_geodetic, geodetic_to_ecef};
 use crate::ellipsoid::Ellipsoid;
@@ -12,14 +26,19 @@ use crate::math::Vec3;
 use crate::polygon::MultiPolygon;
 use crate::satellite::{SatelliteFrame, ScanAngles};
 
-fn check_len(a: usize, b: usize) -> Result<()> {
-    if a == b {
-        Ok(())
-    } else {
-        Err(GeoError::InvalidArgument(format!(
-            "output length {b} != input length {a}"
-        )))
+/// Writes `f(input[i])` into `out[i]` after checking that the lengths match.
+fn map_into<T: Copy, U>(input: &[T], out: &mut [U], f: impl Fn(T) -> U) -> Result<()> {
+    if input.len() != out.len() {
+        return Err(GeoError::InvalidArgument(format!(
+            "output length {} != input length {}",
+            out.len(),
+            input.len()
+        )));
     }
+    for (o, &x) in out.iter_mut().zip(input) {
+        *o = f(x);
+    }
+    Ok(())
 }
 
 /// Geodetic → ECEF for many points.
@@ -28,10 +47,26 @@ pub fn geodetic_to_ecef_batch(ell: &Ellipsoid, points: &[Geodetic]) -> Vec<Ecef>
     points.iter().map(|g| geodetic_to_ecef(ell, g)).collect()
 }
 
+/// Geodetic → ECEF for many points, into a buffer.
+///
+/// # Errors
+/// [`GeoError::InvalidArgument`] when the buffer length differs.
+pub fn geodetic_to_ecef_into(ell: &Ellipsoid, points: &[Geodetic], out: &mut [Ecef]) -> Result<()> {
+    map_into(points, out, |g| geodetic_to_ecef(ell, &g))
+}
+
 /// ECEF → geodetic for many points.
 #[must_use]
 pub fn ecef_to_geodetic_batch(ell: &Ellipsoid, points: &[Ecef]) -> Vec<Geodetic> {
     points.iter().map(|&p| ecef_to_geodetic(ell, p)).collect()
+}
+
+/// ECEF → geodetic for many points, into a buffer.
+///
+/// # Errors
+/// [`GeoError::InvalidArgument`] when the buffer length differs.
+pub fn ecef_to_geodetic_into(ell: &Ellipsoid, points: &[Ecef], out: &mut [Geodetic]) -> Result<()> {
+    map_into(points, out, |p| ecef_to_geodetic(ell, p))
 }
 
 /// Look angles from one station to many targets.
@@ -45,11 +80,7 @@ pub fn look_angles_batch(frame: &LocalFrame, targets: &[Ecef]) -> Vec<LookAngles
 /// # Errors
 /// [`GeoError::InvalidArgument`] when the buffer length differs.
 pub fn look_angles_into(frame: &LocalFrame, targets: &[Ecef], out: &mut [LookAngles]) -> Result<()> {
-    check_len(targets.len(), out.len())?;
-    for (o, &t) in out.iter_mut().zip(targets) {
-        *o = frame.look_angles(t);
-    }
-    Ok(())
+    map_into(targets, out, |t| frame.look_angles(t))
 }
 
 /// Scan angles of many targets from one platform (`None` for a target at
@@ -57,6 +88,15 @@ pub fn look_angles_into(frame: &LocalFrame, targets: &[Ecef], out: &mut [LookAng
 #[must_use]
 pub fn scan_angles_batch(frame: &SatelliteFrame, targets: &[Ecef]) -> Vec<Option<ScanAngles>> {
     targets.iter().map(|&t| frame.scan_angles(t).ok()).collect()
+}
+
+/// Scan angles of many targets from one platform, into a buffer (`None`
+/// for a target at the platform position).
+///
+/// # Errors
+/// [`GeoError::InvalidArgument`] when the buffer length differs.
+pub fn scan_angles_into(frame: &SatelliteFrame, targets: &[Ecef], out: &mut [Option<ScanAngles>]) -> Result<()> {
+    map_into(targets, out, |t| frame.scan_angles(t).ok())
 }
 
 /// Analytic point-in-beam test for many targets.
@@ -73,10 +113,26 @@ pub fn points_in_beam(
     Ok(targets.iter().map(|&t| beam.contains(frame, t)).collect())
 }
 
+/// Analytic point-in-beam test for many targets, into a buffer.
+///
+/// # Errors
+/// [`GeoError::InvalidArgument`] when the buffer length differs.
+pub fn points_in_beam_into(frame: &SatelliteFrame, beam: &Beam, targets: &[Ecef], out: &mut [bool]) -> Result<()> {
+    map_into(targets, out, |t| beam.contains(frame, t))
+}
+
 /// Point-in-multipolygon for many unit vectors.
 #[must_use]
 pub fn contains_batch(mp: &MultiPolygon, points: &[Vec3]) -> Vec<bool> {
     points.iter().map(|&p| mp.contains(p)).collect()
+}
+
+/// Point-in-multipolygon for many unit vectors, into a buffer.
+///
+/// # Errors
+/// [`GeoError::InvalidArgument`] when the buffer length differs.
+pub fn contains_into(mp: &MultiPolygon, points: &[Vec3], out: &mut [bool]) -> Result<()> {
+    map_into(points, out, |p| mp.contains(p))
 }
 
 /// Parallel versions (feature `parallel`).
@@ -144,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn conversions_round_trip() {
+    fn batch_conversions_round_trip() {
         let g = pts();
         let e = geodetic_to_ecef_batch(&WGS84, &g);
         let back = ecef_to_geodetic_batch(&WGS84, &e);
@@ -154,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn look_angles_buffers() {
+    fn look_angles_into_fills_buffer_and_rejects_wrong_length() {
         let f = LocalFrame::new(&Geodetic::from_degrees(45.0, 0.0, 0.0).unwrap());
         let t = vec![geo_satellite_position(0.0); 3];
         let v = look_angles_batch(&f, &t);
@@ -169,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn satellite_batches() {
+    fn satellite_batches_handle_target_at_platform() {
         let f = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric).unwrap();
         let targets = geodetic_to_ecef_batch(&WGS84, &pts());
         let mut with_self = targets.clone();
@@ -188,10 +244,58 @@ mod tests {
     }
 
     #[test]
-    fn contains_many() {
+    fn contains_batch_matches_single_point_tests() {
         let mp: MultiPolygon = Polygon::circle(Vec3::Z, 0.5, 64).unwrap().into();
         let r = contains_batch(&mp, &[lonlat_to_unit([0.0, 89.0]), lonlat_to_unit([0.0, 0.0])]);
         assert_eq!(r, vec![true, false]);
+    }
+
+    #[test]
+    fn into_variants_match_allocating_variants() {
+        let g = pts();
+        let e = geodetic_to_ecef_batch(&WGS84, &g);
+        let mut ecef = vec![Vec3::ZERO; g.len()];
+        geodetic_to_ecef_into(&WGS84, &g, &mut ecef).unwrap();
+        assert_eq!(ecef, e);
+        let mut geo = g.clone();
+        ecef_to_geodetic_into(&WGS84, &e, &mut geo).unwrap();
+        assert_eq!(geo, ecef_to_geodetic_batch(&WGS84, &e));
+        let f = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric).unwrap();
+        let mut scans = vec![None; e.len()];
+        scan_angles_into(&f, &e, &mut scans).unwrap();
+        assert_eq!(scans, scan_angles_batch(&f, &e));
+        let shape = BeamShape::Circular { half_angle_rad: 0.15 };
+        let beam = Beam::new(Vec3::Z, &shape).unwrap();
+        let mut inside = vec![false; e.len()];
+        points_in_beam_into(&f, &beam, &e, &mut inside).unwrap();
+        assert_eq!(inside, points_in_beam(&f, Vec3::Z, &shape, &e).unwrap());
+        assert!(inside.iter().any(|&b| b) && inside.iter().any(|&b| !b));
+        let mp: MultiPolygon = Polygon::circle(Vec3::Z, 0.5, 64).unwrap().into();
+        let u: Vec<Vec3> = g.iter().map(Geodetic::to_unit_vector).collect();
+        let mut member = vec![false; u.len()];
+        contains_into(&mp, &u, &mut member).unwrap();
+        assert_eq!(member, contains_batch(&mp, &u));
+    }
+
+    #[test]
+    fn into_variants_reject_buffer_of_wrong_length() {
+        let g = pts();
+        let e = geodetic_to_ecef_batch(&WGS84, &g);
+        let f = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric).unwrap();
+        let beam = Beam::new(Vec3::Z, &BeamShape::Circular { half_angle_rad: 0.1 }).unwrap();
+        let mp: MultiPolygon = Polygon::circle(Vec3::Z, 0.5, 64).unwrap().into();
+        let invalid = |r: Result<()>| matches!(r, Err(GeoError::InvalidArgument(_)));
+        assert!(invalid(geodetic_to_ecef_into(&WGS84, &g, &mut [])));
+        assert!(invalid(ecef_to_geodetic_into(&WGS84, &e, &mut g.clone()[1..])));
+        assert!(invalid(scan_angles_into(&f, &e, &mut [None])));
+        assert!(invalid(points_in_beam_into(&f, &beam, &e, &mut [false; 3])));
+        assert!(invalid(contains_into(&mp, &[Vec3::Z], &mut [])));
+    }
+
+    #[test]
+    fn into_variants_accept_empty_input() {
+        let f = LocalFrame::new(&Geodetic::from_degrees(0.0, 0.0, 0.0).unwrap());
+        assert!(look_angles_into(&f, &[], &mut []).is_ok());
     }
 
     #[cfg(feature = "parallel")]
