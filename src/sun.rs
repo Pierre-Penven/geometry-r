@@ -98,10 +98,26 @@ pub fn is_sun_outage(station: Ecef, sat: Ecef, unix_s: f64, threshold_rad: f64) 
 /// `sat_at` returns the satellite ECEF position at a time (constant for a GEO
 /// satellite). The interval is scanned every `step_s` seconds and each edge
 /// is refined by bisection to 0.1 s. `step_s` must be shorter than the
-/// shortest outage to be detected (a few minutes is typical).
+/// shortest outage to be detected (a few minutes is typical). The cost is
+/// one Sun position per step, so it grows with `(end_s − start_s) / step_s`.
 ///
 /// # Errors
-/// [`GeoError::InvalidArgument`] for a non-positive step or an empty span.
+/// [`GeoError::InvalidArgument`] for non-finite bounds or step, a
+/// non-positive step, a step too small to advance time at the magnitude of
+/// the bounds, or an empty span.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+/// use geometry_r::sun::sun_outage_windows;
+///
+/// let station = Geodetic::from_degrees(0.0, 0.0, 0.0)?.to_ecef();
+/// let sat = geo_satellite_position(0.0);
+/// let equinox = 1_710_892_800.0; // 2024-03-20T00:00:00Z
+/// let windows = sun_outage_windows(station, |_| sat, equinox, equinox + 86_400.0, 60.0, 1f64.to_radians())?;
+/// assert_eq!(windows.len(), 1); // around local noon
+/// # Ok::<(), GeoError>(())
+/// ```
 pub fn sun_outage_windows<F>(
     station: Ecef,
     sat_at: F,
@@ -125,8 +141,19 @@ pub(crate) fn find_windows<P: Fn(f64) -> bool>(
     step_s: f64,
     pred: P,
 ) -> Result<Vec<(f64, f64)>> {
-    if step_s.is_nan() || step_s <= 0.0 || end_s.is_nan() || start_s.is_nan() || end_s <= start_s {
-        return Err(GeoError::InvalidArgument("need step > 0 and end > start".into()));
+    let span_ok = start_s.is_finite() && end_s.is_finite() && end_s > start_s;
+    let step_ok = step_s.is_finite() && step_s > 0.0;
+    if !(span_ok && step_ok) {
+        return Err(GeoError::InvalidArgument(format!(
+            "need finite start < end and finite step > 0, got [{start_s}, {end_s}] step {step_s}"
+        )));
+    }
+    // Below one ulp of the bounds, `t + step_s == t` and the scan would never end.
+    let magnitude = start_s.abs().max(end_s.abs());
+    if magnitude + step_s == magnitude {
+        return Err(GeoError::InvalidArgument(format!(
+            "step {step_s} s is below the time resolution at {magnitude} s"
+        )));
     }
     let refine = |lo: f64, hi: f64, lo_val: bool| {
         let steps = bisect_steps_for(hi - lo, WINDOW_EDGE_TOL_S);
@@ -170,6 +197,17 @@ pub enum EclipseState {
 }
 
 /// Conical-shadow eclipse model (spherical Earth of mean radius, finite Sun).
+///
+/// # Examples
+/// ```
+/// use geometry_r::satellite::geo_satellite_position;
+/// use geometry_r::sun::{eclipse_state, sun_position_ecef, EclipseState};
+///
+/// let equinox_midnight = 1_710_892_800.0; // 2024-03-20T00:00:00Z
+/// let sat = geo_satellite_position(0.0);
+/// assert_eq!(eclipse_state(sat, sun_position_ecef(equinox_midnight)), EclipseState::Umbra);
+/// assert_eq!(eclipse_state(sat, sun_position_ecef(equinox_midnight + 43_200.0)), EclipseState::Sunlit);
+/// ```
 #[must_use]
 pub fn eclipse_state(sat: Ecef, sun: Ecef) -> EclipseState {
     let to_sun = sun - sat;
@@ -211,7 +249,7 @@ mod tests {
     const JUN20_NOON: f64 = 1_718_884_800.0;
 
     #[test]
-    fn time_conversions() {
+    fn julian_date_gmst_and_eci_round_trip() {
         assert_eq!(unix_to_julian_date(0.0), JD_UNIX_EPOCH);
         assert_abs_diff_eq!(gmst_rad(JD_J2000).to_degrees(), 280.460_618_37, epsilon = 1e-9);
         let v = Vec3::new(1.0, 2.0, 3.0);
@@ -256,7 +294,39 @@ mod tests {
     }
 
     #[test]
-    fn window_finder_edges() {
+    fn window_finder_rejects_non_finite_bounds_and_step() {
+        let cases = [
+            (0.0, f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 0.0, 1.0),
+            (f64::NAN, 10.0, 1.0),
+            (0.0, f64::NAN, 1.0),
+            (0.0, 10.0, f64::NAN),
+            (0.0, 10.0, f64::INFINITY),
+            (0.0, 10.0, -1.0),
+            (10.0, 10.0, 1.0),
+        ];
+        for (start, end, step) in cases {
+            assert!(
+                matches!(
+                    find_windows(start, end, step, |_| true),
+                    Err(GeoError::InvalidArgument(_))
+                ),
+                "[{start}, {end}] step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_finder_rejects_step_below_time_resolution() {
+        // At 1e18 s one ulp is 128 s, so a 60 s step would never advance.
+        assert!(matches!(
+            find_windows(1e18, 1e18 + 1e6, 60.0, |_| true),
+            Err(GeoError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn window_finder_clips_windows_to_span() {
         // Predicate true at start and end: windows are clipped to the span.
         let w = find_windows(0.0, 100.0, 7.0, |t| !(40.0..60.0).contains(&t)).unwrap();
         assert_eq!(w.len(), 2);

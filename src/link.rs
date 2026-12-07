@@ -1,5 +1,16 @@
 //! Radio-link geometry: slant range, delay, free-space path loss, Doppler and
 //! power flux density.
+//!
+//! ```
+//! use geometry_r::link::{free_space_path_loss_db, propagation_delay_s, slant_range};
+//! use geometry_r::prelude::*;
+//!
+//! let station = Geodetic::from_degrees(48.85, 2.35, 0.0)?.to_ecef();
+//! let range_m = slant_range(station, geo_satellite_position(13f64.to_radians()));
+//! assert!((free_space_path_loss_db(range_m, 12e9) - 205.7).abs() < 0.1); // Ku band
+//! assert!((propagation_delay_s(range_m) - 0.128).abs() < 0.001);
+//! # Ok::<(), GeoError>(())
+//! ```
 
 use crate::coords::Ecef;
 use crate::ellipsoid::SPEED_OF_LIGHT_M_S;
@@ -70,13 +81,13 @@ mod tests {
     }
 
     #[test]
-    fn pfd() {
+    fn pfd_at_geo_range_matches_reference() {
         // 50 dBW EIRP at GEO range: ~-112 dBW/m².
         assert_abs_diff_eq!(power_flux_density_dbw_m2(50.0, 35_786e3), -112.07, epsilon = 0.05);
     }
 
     #[test]
-    fn doppler() {
+    fn approaching_target_gives_positive_doppler() {
         let rr = range_rate(
             Vec3::ZERO,
             Vec3::ZERO,

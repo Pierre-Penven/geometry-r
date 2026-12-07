@@ -3,9 +3,14 @@
 use thiserror::Error;
 
 /// Errors returned by fallible operations of this crate.
+///
+/// The enum is `#[non_exhaustive]`: new variants may be added in minor
+/// releases, so a `match` on it needs a wildcard arm.
 #[derive(Debug, Error, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum GeoError {
-    /// A latitude outside `[-90, 90]` degrees, or a non-finite coordinate.
+    /// A latitude outside `[-90, 90]` degrees, or a non-finite coordinate
+    /// (also used for GeoJSON positions).
     #[error("invalid coordinate: {0}")]
     InvalidCoordinate(String),
 
@@ -13,8 +18,8 @@ pub enum GeoError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
-    /// A polygon ring has fewer than three distinct vertices or is otherwise
-    /// degenerate.
+    /// A polygon ring has fewer than three distinct vertices, or the rings
+    /// do not form a valid polygon (e.g. a hole outside the exterior ring).
     #[error("degenerate polygon: {0}")]
     DegeneratePolygon(String),
 

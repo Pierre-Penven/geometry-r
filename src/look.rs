@@ -9,7 +9,7 @@ use crate::math::{Vec3, wrap_pi, wrap_two_pi};
 use crate::satellite::geo_satellite_position;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-/// Look angles from a geodetic station to an ECEF target.
+/// Look angles from a geodetic station (on WGS-84) to an ECEF target.
 ///
 /// For many targets seen from the same station, build a [`LocalFrame`] once
 /// and call [`LocalFrame::look_angles`].
@@ -28,6 +28,18 @@ pub fn is_visible(frame: &LocalFrame, target: Ecef, min_elevation_rad: f64) -> b
 
 /// A per-azimuth minimum-elevation mask (terrain, buildings, regulatory
 /// mask). Values are linearly interpolated between samples, wrapping at 360°.
+///
+/// # Examples
+/// ```
+/// use geometry_r::look::HorizonMask;
+///
+/// // A ridge to the east: 10° at azimuth 90°, 2° elsewhere.
+/// let deg = f64::to_radians;
+/// let mask = HorizonMask::new(&[(deg(0.0), deg(2.0)), (deg(90.0), deg(10.0)), (deg(180.0), deg(2.0))])?;
+/// assert!((mask.min_elevation(deg(45.0)) - deg(6.0)).abs() < 1e-12);
+/// assert!((mask.min_elevation(deg(270.0)) - deg(2.0)).abs() < 1e-12);
+/// # Ok::<(), geometry_r::error::GeoError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct HorizonMask {
     /// `(azimuth_rad, min_elevation_rad)` sorted by azimuth in `[0, 2π)`.
@@ -118,6 +130,19 @@ pub struct GsoSeparation {
 /// Returns `None` when no part of the arc is visible (polar stations).
 /// The search samples the arc every 0.25° and refines with golden-section
 /// search, giving ~1e-9 rad accuracy.
+///
+/// # Examples
+/// ```
+/// use geometry_r::look::gso_arc_separation;
+/// use geometry_r::prelude::*;
+///
+/// let station = LocalFrame::new(&Geodetic::from_degrees(45.0, 10.0, 0.0)?);
+/// // Pointing at zenith from 45°N: well clear of the arc.
+/// let zenith = station.from_enu(Vec3::new(0.0, 0.0, 1e6));
+/// let sep = gso_arc_separation(&station, zenith, 0.0).expect("arc visible at 45°N");
+/// assert!(sep.angle_rad.to_degrees() > 40.0);
+/// # Ok::<(), GeoError>(())
+/// ```
 #[must_use]
 pub fn gso_arc_separation(station: &LocalFrame, target: Ecef, min_elevation_rad: f64) -> Option<GsoSeparation> {
     let dir = target - station.origin;
@@ -250,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn horizon_mask_interpolation() {
+    fn horizon_mask_interpolates_and_validates_samples() {
         let m = HorizonMask::new(&[(0.0, 0.1), (FRAC_PI_2, 0.3), (PI, 0.1)]).unwrap();
         assert_abs_diff_eq!(m.min_elevation(FRAC_PI_2 / 2.0), 0.2, epsilon = 1e-12);
         // Wrap-around between 180° and 360°/0°.
@@ -276,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn line_of_sight_cases() {
+    fn line_of_sight_is_clear_for_near_satellites_and_blocked_through_earth() {
         let a = Geodetic::from_degrees(0.0, 0.0, 550e3).unwrap().to_ecef();
         let b = Geodetic::from_degrees(0.0, 20.0, 550e3).unwrap().to_ecef();
         let c = Geodetic::from_degrees(0.0, 90.0, 550e3).unwrap().to_ecef();
@@ -297,7 +322,7 @@ mod tests {
     }
 
     #[test]
-    fn gso_arc_separation_cases() {
+    fn gso_arc_separation_is_zero_on_arc_and_none_at_pole() {
         let f = LocalFrame::new(&st(45.0, 10.0));
         // Pointing exactly at a GEO slot: zero separation.
         let r = gso_arc_separation(&f, geo_satellite_position(20f64.to_radians()), 0.0).unwrap();

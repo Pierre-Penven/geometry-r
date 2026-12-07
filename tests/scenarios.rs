@@ -1,7 +1,10 @@
 //! End-to-end scenarios across modules: antimeridian, poles, GEO/LEO
 //! geometry, GeoJSON round trips and polygon-operation consistency.
 
+mod common;
+
 use approx::assert_abs_diff_eq;
+use common::{check_membership, sample_points};
 use geometry_r::footprint::{Beam, BeamShape, beam_footprint, coverage_contour};
 use geometry_r::geojson::{self, EdgeInterpretation, ReadOptions, WriteOptions};
 use geometry_r::polygon::{MultiPolygon, Polygon, lonlat_to_unit};
@@ -13,41 +16,6 @@ const GC: ReadOptions = ReadOptions {
     edges: EdgeInterpretation::GreatCircle,
     dissolve: false,
 };
-
-/// Deterministic pseudo-random points (no external RNG dependency).
-fn sample_points(n: usize, seed: u64) -> Vec<Vec3> {
-    let mut s = seed;
-    let mut next = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        (s >> 11) as f64 / (1u64 << 53) as f64
-    };
-    (0..n)
-        .map(|_| {
-            let z = 2.0 * next() - 1.0;
-            let t = 2.0 * PI * next();
-            let r = (1.0 - z * z).sqrt();
-            Vec3::new(r * t.cos(), r * t.sin(), z)
-        })
-        .collect()
-}
-
-/// Membership of a boolean result must agree with the operands, away from
-/// boundaries.
-fn check_membership(a: &MultiPolygon, b: &MultiPolygon, seed: u64) {
-    let i = a.intersection(b);
-    let u = a.union(b);
-    let d = a.difference(b);
-    let x = a.xor(b);
-    for p in sample_points(400, seed) {
-        let (ia, ib) = (a.contains(p), b.contains(p));
-        assert_eq!(i.contains(p), ia && ib, "intersection at {p:?}");
-        assert_eq!(u.contains(p), ia || ib, "union at {p:?}");
-        assert_eq!(d.contains(p), ia && !ib, "difference at {p:?}");
-        assert_eq!(x.contains(p), ia != ib, "xor at {p:?}");
-    }
-}
 
 #[test]
 fn geo_beam_coverage_of_a_service_area() {

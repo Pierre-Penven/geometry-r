@@ -54,6 +54,19 @@ impl BeamShape {
 
 /// A beam ready for fast repeated tests: orthonormal basis around the
 /// boresight plus the ellipse axes. Build it once, test millions of points.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+/// use geometry_r::satellite::NadirReference;
+///
+/// let frame = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric)?;
+/// // A 1° circular beam pointing at nadir (body +Z).
+/// let beam = Beam::new(Vec3::Z, &BeamShape::Circular { half_angle_rad: 1f64.to_radians() })?;
+/// assert!(beam.contains(&frame, Geodetic::from_degrees(0.0, 0.0, 0.0)?.to_ecef()));
+/// assert!(!beam.contains(&frame, Geodetic::from_degrees(30.0, 0.0, 0.0)?.to_ecef()));
+/// # Ok::<(), GeoError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Beam {
     b: Vec3,
@@ -183,6 +196,20 @@ const BROKEN_BISECTION: &str = "bisection keeps its lower bound on the Earth";
 /// # Errors
 /// [`GeoError::InvalidArgument`] for `n < 3` or an invalid shape;
 /// [`GeoError::NoIntersection`] when the boresight misses the Earth.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+/// use geometry_r::satellite::NadirReference;
+///
+/// let frame = SatelliteFrame::geo_nadir(geo_satellite_position(0.0), NadirReference::Geocentric)?;
+/// let target = Geodetic::from_degrees(45.0, 5.0, 0.0)?.to_ecef();
+/// let boresight = frame.direction_to(target)?;
+/// let shape = BeamShape::Circular { half_angle_rad: 0.3f64.to_radians() };
+/// let footprint = beam_footprint(&frame, boresight, &shape, 72)?;
+/// assert!(footprint.contains_lonlat([5.0, 45.0]));
+/// # Ok::<(), GeoError>(())
+/// ```
 pub fn beam_footprint(frame: &SatelliteFrame, boresight_body: Vec3, shape: &BeamShape, n: usize) -> Result<Polygon> {
     if n < 3 {
         return Err(GeoError::InvalidArgument(format!(
@@ -215,7 +242,19 @@ pub fn beam_footprint(frame: &SatelliteFrame, boresight_body: Vec3, shape: &Beam
 ///
 /// # Errors
 /// [`GeoError::InvalidArgument`] for `n < 3`, an elevation outside
-/// `[0, π/2)`, or a satellite inside the Earth.
+/// `[0, π/2)`, or a satellite position that is not finite or not above the
+/// ellipsoid.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+///
+/// // Area that sees a GEO satellite at 0°E above 10° elevation.
+/// let cov = coverage_contour(geo_satellite_position(0.0), 10f64.to_radians(), 180)?;
+/// assert!(cov.contains_lonlat([0.0, 45.0]));
+/// assert!(!cov.contains_lonlat([120.0, 0.0]));
+/// # Ok::<(), GeoError>(())
+/// ```
 pub fn coverage_contour(sat: Ecef, min_elevation_rad: f64, n: usize) -> Result<Polygon> {
     if n < 3 {
         return Err(GeoError::InvalidArgument(format!(
@@ -225,6 +264,11 @@ pub fn coverage_contour(sat: Ecef, min_elevation_rad: f64, n: usize) -> Result<P
     if !(0.0..FRAC_PI_2).contains(&min_elevation_rad) {
         return Err(GeoError::InvalidArgument(format!(
             "elevation {min_elevation_rad} rad must be in [0, π/2)"
+        )));
+    }
+    if !sat.is_finite() {
+        return Err(GeoError::InvalidArgument(format!(
+            "satellite position {sat:?} is not finite"
         )));
     }
     if ecef_to_geodetic(&WGS84, sat).alt_m <= 0.0 {
@@ -280,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn coverage_contour_geo() {
+    fn geo_coverage_contour_vertices_sit_at_mask_elevation() {
         let sat = geo_satellite_position(0.0);
         let c = coverage_contour(sat, 10f64.to_radians(), 180).unwrap();
         // Every vertex sees the satellite at ~10° elevation.
@@ -314,6 +358,28 @@ mod tests {
         ));
         assert!(matches!(
             coverage_contour(Vec3::X, 0.1, 10),
+            Err(GeoError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn coverage_contour_rejects_non_finite_satellite_position() {
+        for sat in [
+            Vec3::new(f64::NAN, 0.0, 0.0),
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+            Vec3::new(0.0, f64::NEG_INFINITY, 0.0),
+        ] {
+            assert!(matches!(
+                coverage_contour(sat, 0.1, 10),
+                Err(GeoError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn coverage_contour_rejects_nan_elevation() {
+        assert!(matches!(
+            coverage_contour(geo_satellite_position(0.0), f64::NAN, 10),
             Err(GeoError::InvalidArgument(_))
         ));
     }
@@ -380,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn beam_errors() {
+    fn beam_functions_reject_invalid_input() {
         let f = geo_frame(0.0);
         let ok = BeamShape::Circular { half_angle_rad: 0.01 };
         assert!(matches!(
@@ -412,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn gaussian_gain() {
+    fn gaussian_gain_drops_3db_at_half_beamwidth() {
         assert_abs_diff_eq!(gaussian_gain_db(40.0, 0.0, 0.01), 40.0);
         assert_abs_diff_eq!(gaussian_gain_db(40.0, 0.005, 0.01), 37.0);
     }
