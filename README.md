@@ -153,6 +153,22 @@ assert!((f - 0.5).abs() < 0.01);
 # Ok::<(), GeoError>(())
 ```
 
+### Many points at once
+
+```rust
+use geometry_r::batch::look_angles_into;
+use geometry_r::prelude::*;
+
+let station = LocalFrame::new(&Geodetic::from_degrees(48.85, 2.35, 35.0)?); // build once
+let sats: Vec<Ecef> = (0..8).map(|i| geo_satellite_position(f64::from(i).to_radians())).collect();
+let mut looks = vec![LookAngles { azimuth_rad: 0.0, elevation_rad: 0.0, range_m: 0.0 }; sats.len()];
+look_angles_into(&station, &sats, &mut looks)?; // no allocation: reuse `looks` every epoch
+assert!(looks.iter().all(|l| l.elevation_rad > 0.0));
+# Ok::<(), GeoError>(())
+```
+
+With the `parallel` feature, `geometry_r::batch::par` has multi-core versions.
+
 To run the bundled examples:
 
 ```sh
@@ -164,7 +180,7 @@ cargo run --release --example bench
 
 | Command | What it does |
 |---|---|
-| `make test` | Unit tests, integration tests, doctests (including this README) |
+| `make test` | Unit tests, integration, property and robustness tests, doctests (including this README) |
 | `make lint` | Clippy with warnings as errors |
 | `make cov` | Coverage summary with missing lines |
 | `make bench` | Micro-benchmarks |
@@ -176,7 +192,8 @@ cargo run --release --example bench
 | Problem | Cause and fix |
 |---|---|
 | `InvalidCoordinate("latitude ... outside [-90, 90]")` | Coordinates are swapped. GeoJSON order is `[lon, lat]`, but `Geodetic::from_degrees` takes `(lat, lon, alt)`. |
-| `DegeneratePolygon` | A ring has fewer than three distinct points after duplicates and spikes are removed. |
+| `DegeneratePolygon` | A ring has fewer than three distinct points after duplicates and spikes are removed, or a hole lies outside the exterior ring. The exterior must come first. |
+| `InvalidCoordinate` while reading GeoJSON | A position has a latitude outside [−90, 90] (often `[lat, lon]` written instead of `[lon, lat]`). |
 | `NoIntersection` from footprints or `scan_to_ground` | The ray points past the Earth's limb. Check the boresight. |
 | `NoConvergence` from `vincenty_inverse` | The points are nearly antipodal. Use `geodesic_distance`, which falls back to the sphere. |
 | A polygon covers the "wrong side" of the Earth | It is larger than a hemisphere. Build it with `Orientation::AsGiven` and a counter-clockwise exterior. |

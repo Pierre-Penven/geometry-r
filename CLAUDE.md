@@ -73,11 +73,12 @@ Note: the library is general-purpose. Do not mention any specific application
   - `scripts/docs/new_adr.sh "title"` creates a new ADR.
   - When you add, remove or rename a module or public type, update the C4
     component diagram and the technical-design component table.
-  - README code blocks are compiled as doctests (`ReadmeDoctests` in
-    `lib.rs`), so keep their printed outputs real.
+  - README and technical-design code blocks are compiled as doctests
+    (`ReadmeDoctests`, `TechnicalDesignDoctests` in `lib.rs`), so keep
+    their printed outputs real.
 - `unsafe_code = "forbid"`, `missing_docs = "warn"`.
-- Errors: one `GeoError` enum (thiserror). Never call `unwrap` on input. Tests
-  assert specific error variants.
+- Errors: one `GeoError` enum (thiserror, `#[non_exhaustive]`). Never call
+  `unwrap` on input. Tests assert specific error variants.
 
 ### i_overlay facts (verified on 4.5)
 - Points are `[f64; 2]` and shapes are `Vec<Vec<[f64; 2]>>`. Use
@@ -232,10 +233,15 @@ src/
     mod.rs        Cap, Polygon, MultiPolygon, area, contains, cleanup, enclosing_cap
     boolean.rs    gnomonic chart + cube-face overlay, coverage fraction
     antimeridian.rs  RFC 7946 split (with collinear-vertex restoration), lon/lat bbox
+    planar.rs     (private) winding offset, i_overlay orientation adapter
   geojson.rs      parse and serialize
   batch.rs        batch, `*_into` and `par::*` (feature `parallel`) APIs
 examples/         quickstart.rs, bench.rs (std::time micro-benchmarks)
-tests/scenarios.rs  integration: antimeridian, poles, GEO/LEO, GeoJSON round trip, membership checks
+tests/
+  scenarios.rs    integration: antimeridian, poles, GEO/LEO, GeoJSON round trip, membership checks
+  properties.rs   random-input properties: rotation invariance, boolean identities, round trips
+  robustness.rs   bad input gives typed errors (no panic/hang/OOM); public types are Send + Sync
+  common/mod.rs   shared deterministic RNG and geometry helpers
 ```
 
 Conventions:
@@ -243,7 +249,10 @@ Conventions:
 - Spherical polygon vertices use **geodetic** lat/lon treated as spherical, the
   same convention as GeoJSON and S2. Footprints built from ECEF ray hits go
   through `Geodetic::from_ecef(..).to_unit_vector()` so they match.
-- Azimuth runs clockwise from north in [0, 2π). Longitude is in (−π, π].
+- Azimuth runs clockwise from north in [0, 2π). Longitude is in (−π, π]
+  (use `math::longitude_rad`, not a bare `atan2`, which can return −π).
+- Low-level conversions take an `&Ellipsoid`; satellite-geometry
+  conveniences use WGS-84 and say so in their docs (ADR 0006).
 - Mark public functions with `#[must_use]` where it applies. Use `#[inline]` on
   small hot functions.
 
@@ -283,6 +292,14 @@ Open items / roadmap:
   in a gnomonic chart, where lines are great circles, but wrong in the lon/lat
   plane. `antimeridian::Restorer` re-inserts them.
 - `rustfmt.toml` sets `max_width = 120`.
+- Validate input before any work that scales with its values. GeoJSON
+  latitudes are checked before lon/lat densification: a latitude of 1e300
+  once asked for ~1e300 vertices.
+- Never feed a non-finite value into a bisection: `expect` on a bisection
+  result is only sound for finite input (it once panicked on a NaN
+  satellite position).
+- Loops that step a float (`t += step`) need finite bounds and a step above
+  one ulp of the bounds, or they never end.
 
 ## 7. Testing requirements
 - Unit tests next to the code and integration tests in `tests/`. Cover positive,
@@ -295,4 +312,9 @@ Open items / roadmap:
   angles, area of a spherical cap `2πR²(1−cos r)`, and equality of boolean-op
   areas: |A∪B| = |A| + |B| − |A∩B|.
 - Property-style checks: round trips (geodetic↔ECEF, scan↔ground, GeoJSON),
-  and contains consistent with intersection.
+  contains consistent with intersection, and invariance of boolean areas
+  under rotation (`tests/properties.rs`, deterministic RNG in
+  `tests/common`).
+- Robustness: every new fallible public function gets a non-finite-input
+  case in `tests/robustness.rs`; every new public type goes into its
+  `Send + Sync` check.

@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - 2026-11-06
+## [0.1.0] - Unreleased
 
 First release.
 
@@ -38,7 +38,15 @@ First release.
   - Writing with antimeridian splitting and polar closure.
 - **Link and Sun:** free-space path loss, delay, Doppler, power flux density,
   GMST, Sun position, sun-outage windows, eclipse.
-- **Batch APIs**, with rayon-parallel versions behind the `parallel`
-  feature.
+- **Batch APIs**: allocating `*_batch` functions, allocation-free `*_into`
+  versions that fill a caller buffer, and rayon-parallel versions behind the
+  `parallel` feature.
+- **Input validation:** non-finite or out-of-range input returns a typed
+  `GeoError` instead of panicking, hanging or allocating without bound.
+  This covers GeoJSON latitudes (checked before densification),
+  satellite positions, sun-outage time spans, densification steps
+  (`polygon::MIN_DENSIFY_STEP_RAD`), and holes outside the exterior ring.
+  `GeoError` is `#[non_exhaustive]`.
+- Every public type is `Send + Sync`.
 
 [0.1.0]: https://github.com/Pierre-Penven/geometry-r/releases/tag/v0.1.0
