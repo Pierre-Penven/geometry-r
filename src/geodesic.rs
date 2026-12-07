@@ -7,11 +7,26 @@
 //! * **Ellipsoidal** functions (Vincenty): millimetre accuracy on WGS-84.
 //!
 //! All angles are in radians, all distances in metres.
+//!
+//! ```
+//! use geometry_r::ellipsoid::{EARTH_MEAN_RADIUS_M, WGS84};
+//! use geometry_r::geodesic::{great_circle_distance, vincenty_inverse};
+//! use geometry_r::prelude::*;
+//!
+//! // Across the antimeridian: 1° of longitude on the equator.
+//! let a = Geodetic::from_degrees(0.0, 179.5, 0.0)?;
+//! let b = Geodetic::from_degrees(0.0, -179.5, 0.0)?;
+//! let sphere = great_circle_distance(&a, &b, EARTH_MEAN_RADIUS_M);
+//! let ellipsoid = vincenty_inverse(&WGS84, &a, &b)?.distance_m;
+//! assert!((sphere - 111_195.0).abs() < 1.0);
+//! assert!((ellipsoid - 111_319.49).abs() < 0.01);
+//! # Ok::<(), GeoError>(())
+//! ```
 
 use crate::coords::Geodetic;
 use crate::ellipsoid::{EARTH_MEAN_RADIUS_M, Ellipsoid};
 use crate::error::{GeoError, Result};
-use crate::math::{Vec3, wrap_pi, wrap_two_pi};
+use crate::math::{Vec3, longitude_rad, wrap_pi, wrap_two_pi};
 
 /// Below this projection length a point is treated as a pole of a great
 /// circle (|sin| of its distance from the pole, ≈ 6 µm on the Earth).
@@ -116,13 +131,13 @@ pub fn slerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
 }
 
 /// Converts a unit vector (geocentric direction) to a spherical lat/lon,
-/// altitude zero.
+/// altitude zero. The longitude is in `(-π, π]`.
 #[inline]
 #[must_use]
 pub fn unit_vector_to_geodetic(v: Vec3) -> Geodetic {
     Geodetic {
         lat_rad: v.z.atan2(v.x.hypot(v.y)),
-        lon_rad: v.y.atan2(v.x),
+        lon_rad: longitude_rad(v.x, v.y),
         alt_m: 0.0,
     }
 }
@@ -446,6 +461,12 @@ mod tests {
     }
 
     #[test]
+    fn unit_vector_to_geodetic_keeps_longitude_in_half_open_range() {
+        let g = unit_vector_to_geodetic(Vec3::new(-1.0, -0.0, 0.0));
+        assert_eq!(g.lon_rad, std::f64::consts::PI);
+    }
+
+    #[test]
     fn slerp_degenerate_cases() {
         let v = slerp(Vec3::X, Vec3::X, 0.5);
         assert_abs_diff_eq!(v.x, 1.0, epsilon = 1e-15);
@@ -455,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_and_along_track() {
+    fn cross_and_along_track_distances_match_spherical_values() {
         let a = g(0.0, 0.0);
         let b = g(0.0, 10.0);
         let p = g(1.0, 5.0);
@@ -477,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn segment_distance() {
+    fn distance_to_segment_uses_perpendicular_or_nearest_endpoint() {
         let a = g(0.0, 0.0);
         let b = g(0.0, 10.0);
         let r = 1.0;

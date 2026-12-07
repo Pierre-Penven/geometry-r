@@ -186,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn wgs84_constants() {
+    fn wgs84_derived_constants_match_published_values() {
         assert_abs_diff_eq!(WGS84.b, 6_356_752.314_245, epsilon = 1e-5);
         assert_abs_diff_eq!(WGS84.e2, 0.006_694_379_990_14, epsilon = 1e-14);
         assert_abs_diff_eq!(WGS84.ep2, 0.006_739_496_742_28, epsilon = 1e-14);
@@ -195,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn radii() {
+    fn radii_of_curvature_match_axes_at_equator_and_pole() {
         assert_abs_diff_eq!(WGS84.geocentric_radius(0.0), WGS84.a, epsilon = 1e-6);
         assert_abs_diff_eq!(
             WGS84.geocentric_radius(std::f64::consts::FRAC_PI_2),
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn ray_hits_and_misses() {
+    fn ray_intersection_finds_entry_exit_and_misses() {
         let o = Vec3::new(10.0 * WGS84.a, 0.0, 0.0);
         let t = WGS84.ray_intersection(o, -Vec3::X, 0.0).expect("hits");
         assert_abs_diff_eq!(t, 9.0 * WGS84.a, epsilon = 1e-6);
@@ -223,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn segment_blocking() {
+    fn segment_through_earth_is_blocked_and_clear_segment_is_not() {
         let a = Vec3::new(WGS84.a + 500e3, 0.0, 0.0);
         let b = Vec3::new(-(WGS84.a + 500e3), 0.0, 0.0);
         assert!(WGS84.segment_blocked(a, b, 0.0));

@@ -3,7 +3,7 @@
 
 use crate::ellipsoid::{Ellipsoid, WGS84};
 use crate::error::{GeoError, Result};
-use crate::math::{Mat3, Vec3, wrap_pi, wrap_two_pi};
+use crate::math::{Mat3, Vec3, longitude_rad, wrap_pi, wrap_two_pi};
 
 /// An ECEF position in metres. Alias of [`Vec3`] so that vector algebra
 /// applies directly.
@@ -13,7 +13,19 @@ pub type Ecef = Vec3;
 /// ellipsoid, and height above that ellipsoid in metres.
 ///
 /// Longitude is always normalised to `(-π, π]`, so a point given at 190°E is
-/// stored as -170°.
+/// stored as -170°. The constructors validate every field; the fields are
+/// public for cheap reads, so code that writes them directly must keep these
+/// invariants.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+///
+/// let g = Geodetic::from_degrees(10.0, 190.0, 0.0)?;
+/// assert!((g.lon_deg() + 170.0).abs() < 1e-12);
+/// assert!(matches!(Geodetic::from_degrees(91.0, 0.0, 0.0), Err(GeoError::InvalidCoordinate(_))));
+/// # Ok::<(), GeoError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geodetic {
     /// Geodetic latitude in radians, `[-π/2, π/2]`.
@@ -103,10 +115,24 @@ pub fn geodetic_to_ecef(ell: &Ellipsoid, g: &Geodetic) -> Ecef {
 /// Converts ECEF coordinates to geodetic on the given ellipsoid.
 ///
 /// Uses Heikkinen's closed-form solution: no iteration, sub-millimetre
-/// accuracy from the Earth's surface out to beyond the geostationary orbit.
+/// accuracy from 400 m below the surface out to beyond the geostationary
+/// orbit. The longitude is in `(-π, π]`. Deep inside the Earth (near its
+/// centre) the closed form degrades; geodetic coordinates are not meaningful
+/// there anyway.
+///
+/// # Examples
+/// ```
+/// use geometry_r::coords::{ecef_to_geodetic, geodetic_to_ecef, Geodetic};
+/// use geometry_r::ellipsoid::WGS84;
+///
+/// let g = Geodetic::from_degrees(33.3, 44.4, 6000.0)?;
+/// let back = ecef_to_geodetic(&WGS84, geodetic_to_ecef(&WGS84, &g));
+/// assert!((back.alt_m - 6000.0).abs() < 1e-3);
+/// # Ok::<(), geometry_r::error::GeoError>(())
+/// ```
 #[must_use]
 pub fn ecef_to_geodetic(ell: &Ellipsoid, p: Ecef) -> Geodetic {
-    let lon = p.y.atan2(p.x);
+    let lon = longitude_rad(p.x, p.y);
     let rho2 = p.x * p.x + p.y * p.y;
     let rho = rho2.sqrt();
 
@@ -162,6 +188,19 @@ pub struct LookAngles {
 /// Building the frame costs a few trigonometric calls; transforming points
 /// afterwards is a 3×3 product. Build it once per ground station and reuse it
 /// for every satellite or epoch.
+///
+/// # Examples
+/// ```
+/// use geometry_r::prelude::*;
+///
+/// let station = LocalFrame::new(&Geodetic::from_degrees(48.85, 2.35, 35.0)?);
+/// let look = station.look_angles(geo_satellite_position(13f64.to_radians()));
+/// assert!((look.elevation_rad.to_degrees() - 33.0).abs() < 0.1);
+/// // East of the station, on the horizon, is azimuth 90°.
+/// let east = station.from_enu(Vec3::new(1000.0, 0.0, 0.0));
+/// assert!((station.look_angles(east).azimuth_rad.to_degrees() - 90.0).abs() < 1e-9);
+/// # Ok::<(), GeoError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LocalFrame {
     /// Origin of the frame in ECEF.
@@ -233,6 +272,13 @@ impl LocalFrame {
         self.rot.mul_vec(d)
     }
 
+    /// ENU direction → ECEF direction. No translation.
+    #[inline]
+    #[must_use]
+    pub fn dir_from_enu(&self, d: Vec3) -> Vec3 {
+        self.rot.mul_vec_t(d)
+    }
+
     /// Azimuth, elevation and range of an ECEF target from the origin.
     #[inline]
     #[must_use]
@@ -267,11 +313,31 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     #[test]
-    fn geodetic_validation() {
+    fn geodetic_constructor_rejects_latitude_beyond_poles() {
         assert!(matches!(
             Geodetic::from_degrees(91.0, 0.0, 0.0),
             Err(GeoError::InvalidCoordinate(_))
         ));
+        assert!(matches!(
+            Geodetic::from_degrees(-90.001, 0.0, 0.0),
+            Err(GeoError::InvalidCoordinate(_))
+        ));
+    }
+
+    #[test]
+    fn geodetic_constructor_accepts_exact_poles() {
+        assert_eq!(
+            Geodetic::from_degrees(90.0, 0.0, 0.0).unwrap().lat_rad,
+            std::f64::consts::FRAC_PI_2
+        );
+        assert_eq!(
+            Geodetic::from_degrees(-90.0, 0.0, 0.0).unwrap().lat_rad,
+            -std::f64::consts::FRAC_PI_2
+        );
+    }
+
+    #[test]
+    fn geodetic_constructor_rejects_non_finite_and_wraps_longitude() {
         assert!(matches!(
             Geodetic::from_degrees(f64::NAN, 0.0, 0.0),
             Err(GeoError::InvalidCoordinate(_))
@@ -286,7 +352,31 @@ mod tests {
     }
 
     #[test]
-    fn known_ecef_values() {
+    fn ecef_to_geodetic_keeps_longitude_in_half_open_range() {
+        let g = ecef_to_geodetic(&WGS84, Vec3::new(-7e6, -0.0, 0.0));
+        assert_eq!(g.lon_rad, std::f64::consts::PI);
+    }
+
+    #[test]
+    fn ecef_matches_geographiclib_reference() {
+        // GeographicLib CartConvert documentation: 33.3 44.4 6000 →
+        // 3816209.60 3737108.55 3485109.57.
+        let p = Geodetic::from_degrees(33.3, 44.4, 6000.0).unwrap().to_ecef();
+        assert_abs_diff_eq!(p.x, 3_816_209.60, epsilon = 0.01);
+        assert_abs_diff_eq!(p.y, 3_737_108.55, epsilon = 0.01);
+        assert_abs_diff_eq!(p.z, 3_485_109.57, epsilon = 0.01);
+    }
+
+    #[test]
+    fn enu_directions_round_trip() {
+        let f = LocalFrame::new(&Geodetic::from_degrees(-33.9, 151.2, 0.0).unwrap());
+        let d = Vec3::new(0.3, -0.5, 0.8);
+        assert_abs_diff_eq!(f.dir_from_enu(f.dir_to_enu(d)).distance(d), 0.0, epsilon = 1e-15);
+        assert_abs_diff_eq!(f.dir_from_enu(Vec3::Z).dot(f.up()), 1.0, epsilon = 1e-15);
+    }
+
+    #[test]
+    fn equator_and_pole_map_to_semi_axes() {
         let p = Geodetic::from_degrees(0.0, 0.0, 0.0).unwrap().to_ecef();
         assert_abs_diff_eq!(p.x, WGS84.a, epsilon = 1e-6);
         let p = Geodetic::from_degrees(90.0, 0.0, 0.0).unwrap().to_ecef();
@@ -312,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn sphere_round_trip() {
+    fn sphere_ecef_round_trip_is_exact() {
         let s = Ellipsoid::sphere(6_371_000.0);
         let g = Geodetic::from_degrees(33.0, -100.0, 1234.0).unwrap();
         let back = ecef_to_geodetic(&s, geodetic_to_ecef(&s, &g));
@@ -321,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn enu_and_look_angles() {
+    fn enu_frame_gives_expected_look_angles_and_directions() {
         let st = Geodetic::from_degrees(45.0, 7.0, 300.0).unwrap();
         let f = LocalFrame::new(&st);
         // Point straight up.

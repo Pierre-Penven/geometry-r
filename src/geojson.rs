@@ -57,7 +57,18 @@ fn err(msg: impl Into<String>) -> GeoError {
 ///
 /// # Errors
 /// [`GeoError::GeoJson`] for malformed JSON, unsupported or non-polygonal
-/// geometries; polygon construction errors otherwise.
+/// geometries; [`GeoError::InvalidCoordinate`] for a position with a
+/// latitude outside `[-90, 90]`; polygon construction errors otherwise.
+///
+/// # Examples
+/// ```
+/// use geometry_r::geojson::{parse_str, ReadOptions};
+///
+/// let json = r#"{"type":"Polygon","coordinates":[[[170,-10],[-170,-10],[-170,10],[170,10],[170,-10]]]}"#;
+/// let mp = parse_str(json, &ReadOptions::default())?;
+/// assert!(mp.contains_lonlat([180.0, 0.0])); // across the antimeridian
+/// # Ok::<(), geometry_r::error::GeoError>(())
+/// ```
 pub fn parse_str(s: &str, opts: &ReadOptions) -> Result<MultiPolygon> {
     let v: Value = serde_json::from_str(s).map_err(|e| err(e.to_string()))?;
     parse_value(&v, opts)
@@ -133,6 +144,11 @@ fn parse_position(p: &Value) -> Result<LonLat> {
     }
     let lon = a[0].as_f64().ok_or_else(|| err("longitude must be a number"))?;
     let lat = a[1].as_f64().ok_or_else(|| err("latitude must be a number"))?;
+    // Validate before densifying: an absurd latitude would otherwise ask for
+    // an astronomically large number of interpolated vertices.
+    if !(lon.is_finite() && lat.is_finite()) || lat.abs() > 90.0 {
+        return Err(GeoError::InvalidCoordinate(format!("[{lon}, {lat}]")));
+    }
     Ok([lon, lat])
 }
 
@@ -193,6 +209,17 @@ pub fn to_lonlat_polygons(mp: &MultiPolygon, opts: &WriteOptions) -> Vec<LonLatP
 
 /// GeoJSON geometry value (`Polygon` when there is exactly one part,
 /// `MultiPolygon` otherwise).
+///
+/// # Examples
+/// ```
+/// use geometry_r::geojson::{to_geometry, WriteOptions};
+/// use geometry_r::prelude::*;
+///
+/// let p = Polygon::from_lonlat(&[vec![[170.0, -10.0], [-170.0, -10.0], [-170.0, 10.0], [170.0, 10.0]]])?;
+/// let json = to_geometry(&MultiPolygon::from(p), &WriteOptions::default());
+/// assert_eq!(json["type"], "MultiPolygon"); // split at ±180°
+/// # Ok::<(), GeoError>(())
+/// ```
 #[must_use]
 pub fn to_geometry(mp: &MultiPolygon, opts: &WriteOptions) -> Value {
     let parts = to_lonlat_polygons(mp, opts);
@@ -244,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_errors() {
+    fn parse_rejects_malformed_documents_with_geojson_error() {
         let cases = [
             "not json",
             r#"{"coordinates":[]}"#,
@@ -329,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn writers() {
+    fn writers_emit_polygon_feature_and_empty_multipolygon() {
         let mp = parse_str(
             r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}"#,
             &GC,
@@ -362,6 +389,22 @@ mod tests {
             !out.iter().any(|p| p[0] > 0.0 && p[0] < 170.0),
             "must not go west through 0"
         );
+    }
+
+    #[test]
+    fn huge_latitude_is_rejected_before_densification() {
+        // Densifying this edge first would try to allocate ~1e300 vertices.
+        let s = r#"{"type":"Polygon","coordinates":[[[0,0],[1,1e300],[1,0],[0,0]]]}"#;
+        assert!(matches!(
+            parse_str(s, &ReadOptions::default()),
+            Err(GeoError::InvalidCoordinate(_))
+        ));
+    }
+
+    #[test]
+    fn latitude_just_outside_range_is_rejected() {
+        let s = r#"{"type":"Polygon","coordinates":[[[0,0],[1,90.000001],[1,0],[0,0]]]}"#;
+        assert!(matches!(parse_str(s, &GC), Err(GeoError::InvalidCoordinate(_))));
     }
 
     #[test]

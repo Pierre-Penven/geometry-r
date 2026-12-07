@@ -15,7 +15,7 @@
 //!    membership, with seams along cube edges).
 
 use super::planar::{Contour, orient_shape, push_window_offset};
-use super::{Cap, MultiPolygon, Polygon, clean_ring, enclosing_cap, ring_signed_area};
+use super::{Cap, MultiPolygon, Polygon, clean_ring, enclosing_cap, ring_signed_area, union_cap};
 use crate::math::Vec3;
 use i_overlay::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
 use i_overlay::float::single::SingleFloatOverlay;
@@ -247,34 +247,53 @@ pub(crate) fn overlay_sets(subject: &[&Polygon], clip: &[&Polygon], rule: Overla
     MultiPolygon::new(polygons)
 }
 
+/// Applies `op` to two polygon sets. Shared by the `MultiPolygon` and
+/// `Polygon` methods, so neither has to clone its operands.
+fn boolean_sets(subject: &[&Polygon], clip: &[&Polygon], op: BooleanOp) -> MultiPolygon {
+    let disjoint = match (union_cap(subject.iter().copied()), union_cap(clip.iter().copied())) {
+        (Some(a), Some(b)) => !a.intersects(&b),
+        _ => true,
+    };
+    if disjoint {
+        // Fast paths: no overlay needed (GEO-POLY-09).
+        let owned = |set: &[&Polygon]| set.iter().map(|&p| p.clone()).collect::<Vec<_>>();
+        return MultiPolygon::new(match op {
+            BooleanOp::Intersection => Vec::new(),
+            BooleanOp::Difference => owned(subject),
+            BooleanOp::Union | BooleanOp::Xor => [owned(subject), owned(clip)].concat(),
+        });
+    }
+    overlay_sets(subject, clip, op.rule())
+}
+
 impl MultiPolygon {
     fn refs(&self) -> Vec<&Polygon> {
         self.polygons.iter().collect()
     }
 
-    fn caps_disjoint(&self, other: &MultiPolygon) -> bool {
-        match (self.cap(), other.cap()) {
-            (Some(a), Some(b)) => !a.intersects(&b),
-            _ => true,
-        }
-    }
-
     /// Applies a boolean operation.
+    ///
+    /// The result is exact for great-circle edges up to the planar snapping
+    /// of the overlay engine (millimetres to centimetres on the Earth, see
+    /// the module documentation). Results larger than a hemisphere may come
+    /// back as several pieces joined along cube-face edges.
+    ///
+    /// # Examples
+    /// ```
+    /// use geometry_r::polygon::BooleanOp;
+    /// use geometry_r::prelude::*;
+    ///
+    /// let a = MultiPolygon::from(Polygon::from_lonlat(&[vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]])?);
+    /// let b = MultiPolygon::from(Polygon::from_lonlat(&[vec![[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]])?);
+    /// let both = a.boolean(&b, BooleanOp::Intersection);
+    /// let either = a.union(&b);
+    /// // |A ∪ B| = |A| + |B| − |A ∩ B|
+    /// assert!((either.area_sr() - (a.area_sr() + b.area_sr() - both.area_sr())).abs() < 1e-10);
+    /// # Ok::<(), GeoError>(())
+    /// ```
     #[must_use]
     pub fn boolean(&self, other: &MultiPolygon, op: BooleanOp) -> MultiPolygon {
-        if self.caps_disjoint(other) {
-            // Fast paths: no overlay needed.
-            return match op {
-                BooleanOp::Intersection => MultiPolygon::default(),
-                BooleanOp::Difference => self.clone(),
-                BooleanOp::Union | BooleanOp::Xor => {
-                    let mut v = self.polygons.clone();
-                    v.extend(other.polygons.iter().cloned());
-                    MultiPolygon::new(v)
-                }
-            };
-        }
-        overlay_sets(&self.refs(), &other.refs(), op.rule())
+        boolean_sets(&self.refs(), &other.refs(), op)
     }
 
     /// Intersection.
@@ -341,28 +360,34 @@ impl MultiPolygon {
 }
 
 impl Polygon {
+    /// Applies a boolean operation with another polygon.
+    #[must_use]
+    pub fn boolean(&self, other: &Polygon, op: BooleanOp) -> MultiPolygon {
+        boolean_sets(&[self], &[other], op)
+    }
+
     /// Intersection with another polygon.
     #[must_use]
     pub fn intersection(&self, other: &Polygon) -> MultiPolygon {
-        MultiPolygon::from(self.clone()).intersection(&other.clone().into())
+        self.boolean(other, BooleanOp::Intersection)
     }
 
     /// Union with another polygon.
     #[must_use]
     pub fn union(&self, other: &Polygon) -> MultiPolygon {
-        MultiPolygon::from(self.clone()).union(&other.clone().into())
+        self.boolean(other, BooleanOp::Union)
     }
 
     /// Difference `self − other`.
     #[must_use]
     pub fn difference(&self, other: &Polygon) -> MultiPolygon {
-        MultiPolygon::from(self.clone()).difference(&other.clone().into())
+        self.boolean(other, BooleanOp::Difference)
     }
 
     /// Symmetric difference.
     #[must_use]
     pub fn xor(&self, other: &Polygon) -> MultiPolygon {
-        MultiPolygon::from(self.clone()).xor(&other.clone().into())
+        self.boolean(other, BooleanOp::Xor)
     }
 }
 
@@ -393,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_overlap() {
+    fn overlapping_squares_satisfy_area_identities() {
         let a = mp(rect(0.0, 0.0, 2.0, 2.0));
         let b = mp(rect(1.0, 1.0, 3.0, 3.0));
         let i = a.intersection(&b);
@@ -406,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn across_antimeridian() {
+    fn booleans_and_dissolve_work_across_antimeridian() {
         let a = mp(rect(170.0, -5.0, -170.0, 5.0));
         let b = mp(rect(175.0, -10.0, -175.0, 0.0));
         let i = a.intersection(&b);
@@ -425,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn around_the_pole() {
+    fn booleans_work_around_the_pole() {
         let cap = Polygon::circle(Vec3::Z, 15f64.to_radians(), 360).unwrap();
         let wedge = Polygon::from_lonlat(&[vec![[0.0, 70.0], [90.0, 70.0], [0.0, 89.0]]]).unwrap();
         let a = mp(cap);
@@ -530,6 +555,29 @@ mod tests {
         assert_eq!(u.polygons.len(), 1);
         assert_abs_diff_eq!(target.overlap_area_sr(&u), u.area_sr(), epsilon = 1e-9);
         assert_eq!(MultiPolygon::union_all(&beams[..1]), beams[0]);
+    }
+
+    #[test]
+    fn polygon_methods_match_multipolygon_methods() {
+        let a = rect(0.0, 0.0, 2.0, 2.0);
+        let b = rect(1.0, 1.0, 3.0, 3.0);
+        for op in [
+            BooleanOp::Intersection,
+            BooleanOp::Union,
+            BooleanOp::Difference,
+            BooleanOp::Xor,
+        ] {
+            assert_eq!(a.boolean(&b, op), mp(a.clone()).boolean(&mp(b.clone()), op), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn polygon_methods_take_fast_path_for_disjoint_operands() {
+        let a = rect(0.0, 0.0, 1.0, 1.0);
+        let b = rect(50.0, 0.0, 51.0, 1.0);
+        assert!(a.intersection(&b).is_empty());
+        assert_eq!(a.difference(&b), mp(a.clone()));
+        assert_eq!(a.union(&b).polygons, vec![a.clone(), b.clone()]);
     }
 
     #[test]

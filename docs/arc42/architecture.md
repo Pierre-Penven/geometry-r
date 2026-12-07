@@ -62,6 +62,7 @@ calls.
 | Problem | Approach |
 |---|---|
 | Round Earth and antimeridian | Represent directions as 3D unit vectors. Longitude only appears at the boundaries ([ADR 0001](../adr/0001-unit-vector-spherical-model.md)). |
+| Which ellipsoid | Low-level conversions take an `&Ellipsoid`; satellite-geometry conveniences use WGS-84 ([ADR 0006](../adr/0006-wgs-84-as-the-working-ellipsoid-for-satellite-geometry.md)). |
 | Fast coordinate conversions | Closed-form Heikkinen ECEF → geodetic. Precomputed ENU and satellite frames: one 3×3 product per point. |
 | Polygon booleans on the sphere | Gnomonic projection (great circles become lines) plus the `i_overlay` planar engine. Cube-face tiling for regions too large for one chart ([ADR 0003](../adr/0003-gnomonic-chart-and-cube-faces.md)). |
 | Faces fully inside a large region | Winding-offset correction from one exact point-in-polygon test per face (`polygon::planar::push_window_offset`). |
@@ -88,12 +89,12 @@ See the [C4 container](../c4/2-containers.md) and
 | `footprint` | coverage contour, beam footprint, `Beam` (analytic point-in-beam), Gaussian gain |
 | `link` | path loss, delay, Doppler, PFD |
 | `sun` | GMST, Sun position, sun-outage windows, eclipse |
-| `polygon` | `Cap`, `Polygon`, `MultiPolygon`: construction, area, containment |
-| `polygon::boolean` | chart and cube-face overlay, `BooleanOp`, coverage fraction |
+| `polygon` | `Cap`, `Polygon`, `MultiPolygon`: construction and validation, area, containment |
+| `polygon::boolean` | chart and cube-face overlay, `BooleanOp` (re-exported as `polygon::BooleanOp`), coverage fraction |
 | `polygon::antimeridian` | RFC 7946 conversion, `LonLatBox` |
 | `polygon::planar` (private) | planar area, winding number, winding offset, i_overlay orientation adapter |
 | `geojson` | GeoJSON parsing and writing |
-| `batch` | batch and `*_into` APIs, `par::*` with feature `parallel` |
+| `batch` | `*_batch` (allocating) and `*_into` (caller buffer, no allocation) APIs, `par::*` with feature `parallel` |
 
 ## 6. Runtime View
 
@@ -134,9 +135,17 @@ process.
 
 - **Units:** radians and metres inside the library. Degrees only in
   constructors (`from_degrees`) and GeoJSON. Field names carry the unit.
-- **Error handling:** one `GeoError` enum (thiserror). Every fallible public
-  function returns `Result` and documents its errors. Panics happen only when
-  a proven internal invariant breaks; the `expect` message says which one.
+- **Error handling:**
+  - One `GeoError` enum (thiserror), marked `#[non_exhaustive]` so new
+    variants can be added in minor releases.
+  - Every fallible public function returns `Result` and documents its
+    errors.
+  - Non-finite or out-of-range input is rejected at the API boundary with a
+    typed error. It never causes a panic, a hang or an unbounded
+    allocation; `tests/robustness.rs` checks this across the public API,
+    including truncated and mutated GeoJSON.
+  - Panics happen only when a proven internal invariant breaks; the
+    `expect` message says which one.
 - **Numerical robustness:**
   - `atan2` forms for angles.
   - A half-open rule for arc crossings.
@@ -144,12 +153,26 @@ process.
   - Snapping of output coordinates to ±180 and ±90.
 - **Logging and observability:** none, since the library is pure. The host
   logs.
+- **Concurrency:** no global state and no interior mutability. Every
+  public type is `Send + Sync` (checked at compile time in
+  `tests/robustness.rs`), so hosts can share frames and polygons across
+  threads without locks.
 - **Security:** no `unsafe`, no I/O. Input is validated at the API boundary
-  (non-finite values, out-of-range latitudes, malformed GeoJSON).
+  (non-finite values, out-of-range latitudes, malformed GeoJSON, polygon
+  rings). GeoJSON positions are validated before densification, so the work
+  per edge is bounded by the coordinate ranges.
 - **Testing:**
-  - Unit tests next to the code and integration scenarios in
-    `tests/scenarios.rs`.
-  - Membership-consistency checks of booleans on deterministic random points.
+  - Unit tests next to the code, and rustdoc examples (also run as tests,
+    together with the README and the technical design examples).
+  - `tests/scenarios.rs`: end-to-end scenarios across modules.
+  - `tests/properties.rs`: property checks on deterministic random inputs:
+    boolean areas invariant under rotation (the direct test of "no flat-plane
+    assumption"), area identities and membership on random polygon pairs
+    (chart and cube-face paths), and round trips (geodetic ↔ ECEF, scan ↔
+    ground, GeoJSON).
+  - `tests/robustness.rs`: bad input gives typed errors, never panics;
+    public types are `Send + Sync`.
+  - `tests/common/`: the shared deterministic generator.
   - Coverage measured with `cargo llvm-cov`.
 
 ## 9. Architecture Decisions
@@ -161,6 +184,7 @@ process.
 | [0003](../adr/0003-gnomonic-chart-and-cube-faces.md) | Gnomonic chart with cube-face fallback for spherical booleans |
 | [0004](../adr/0004-pin-rust-1-81.md) | Target Rust 1.81 (superseded by 0005) |
 | [0005](../adr/0005-edition-2024-msrv-1-88.md) | Edition 2024, MSRV Rust 1.88, i_overlay 4 |
+| [0006](../adr/0006-wgs-84-as-the-working-ellipsoid-for-satellite-geometry.md) | WGS-84 as the working ellipsoid for satellite geometry |
 
 ## 10. Quality Requirements
 
@@ -180,8 +204,14 @@ that makes one of them noticeably slower is a regression.
 **Correctness scenarios** (all are tests):
 - Boolean results satisfy |A∪B| = |A| + |B| − |A∩B|.
 - Membership of a boolean result agrees with the operands on random points.
-- Antimeridian and polar inputs give the same areas as equivalent shapes
-  elsewhere.
+- Rotating both operands by any rotation leaves the boolean areas unchanged,
+  so results do not depend on where a shape sits (antimeridian, poles).
+- Geodetic ↔ ECEF round trips stay within 1 mm and 1e-11 rad from −400 m to
+  400 000 km (GEO-COORD-03), and match a GeographicLib reference value.
+
+**Robustness scenarios** (all are tests): NaN, ±∞ and out-of-range input
+returns a typed error; a GeoJSON document truncated at any byte, or with any
+number replaced by an extreme value, never panics.
 
 ## 11. Risks and Technical Debt
 
@@ -191,6 +221,7 @@ that makes one of them noticeably slower is a regression.
 | Vincenty fails for nearly antipodal points | `NoConvergence` error | `geodesic_distance` falls back to the sphere; Karney (roadmap) |
 | Planar snapping in i_overlay (about extent/2³⁰) | ~6 cm on an 85° chart, ~0.1 m on split GeoJSON output | Documented; small polygons are far more precise |
 | A test point exactly on a polygon edge in the winding-offset correction | Wrong offset on one face | Test points chosen at "irrational" coordinates; very unlikely |
+| Hole validation samples one point per hole | A hole that only partly overlaps the exterior is accepted, and the area is then wrong | Holes fully outside (or rings in the wrong order) are rejected; full validation would cost an edge-intersection test |
 | Point-in-polygon is O(n) per query | Slow for very large rings | Edge index (roadmap) |
 | Dependency upgrades that change i_overlay's orientation convention (as 1.x → 4.x did) | Wrong polygon results | All orientation handling sits in `polygon::planar`; the boolean and RFC 7946 tests catch a flip |
 

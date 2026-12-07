@@ -18,27 +18,30 @@ geometry_r is a pure Rust library. Main design choices:
   [ADR 0003](adr/0003-gnomonic-chart-and-cube-faces.md)).
 - **Precompute once, apply many times.** `LocalFrame`, `SatelliteFrame` and
   `Beam` hold rotation matrices, so per-point work is a few dot products.
+- **Validate at the boundary.** Constructors and parsers reject non-finite
+  and out-of-range input with a typed `GeoError`; inner code then relies on
+  the invariants (see §3) instead of re-checking.
 
 ## 2. Components
 
 | Module | Main items | Depends on |
 |---|---|---|
-| `math` | `Vec3`, `Mat3`, `wrap_pi`, `wrap_two_pi`, `wrap_lon_deg(_closed)`, `wrap_lon_delta_deg`, `bisect_last_true`, `bisect_steps_for` | — |
+| `math` | `Vec3`, `Mat3`, `longitude_rad`, `wrap_pi`, `wrap_two_pi`, `wrap_lon_deg(_closed)`, `wrap_lon_delta_deg`, `bisect_last_true`, `bisect_steps_for` | — |
 | `error` | `GeoError`, `Result` | thiserror |
 | `ellipsoid` | `Ellipsoid` (`new`, `sphere`, radii, `normal`, `ray_intersection`, `segment_blocked`), `WGS84`, constants (`EARTH_*`, `GEO_RADIUS_M`, `SPEED_OF_LIGHT_M_S`) | math |
-| `coords` | `Geodetic`, `Ecef`, `geodetic_to_ecef`, `ecef_to_geodetic` (Heikkinen), `LocalFrame`, `LookAngles`, `enu_to_look` | ellipsoid |
+| `coords` | `Geodetic`, `Ecef`, `geodetic_to_ecef`, `ecef_to_geodetic` (Heikkinen), `LocalFrame` (`to_enu`, `from_enu`, `dir_to_enu`, `dir_from_enu`, `look_angles`, `direction`), `LookAngles`, `enu_to_look` | ellipsoid |
 | `geodesic` | `central_angle`, `great_circle_distance`, `haversine_distance`, `initial_bearing`, `destination`, `interpolate`, `midpoint`, `slerp`, `cross_track_distance`, `along_track_distance`, `distance_to_segment`, `vincenty_inverse`, `vincenty_direct`, `geodesic_distance` | coords |
 | `satellite` | `SatelliteFrame` (`lvlh`, `geo_nadir`, `from_axes`, `with_attitude`, `scan_angles`, `ground_intersection`, `scan_to_ground`), `ScanAngles`, `NadirReference`, nadir/elevation relations, `geo_satellite_position`, `sub_satellite_point` | coords |
 | `look` | `look_angles`, `is_visible`, `HorizonMask`, `line_of_sight`, `topocentric_separation`, `gso_arc_separation`, `polarization_skew`, `geo_polarization_skew` | satellite |
 | `footprint` | `BeamShape`, `Beam`, `point_in_beam`, `beam_normalized_radius`, `off_boresight_angle`, `beam_footprint`, `coverage_contour`, `gaussian_gain_db` | satellite, polygon |
 | `link` | `slant_range`, `propagation_delay_s`, `free_space_path_loss_db`, `power_flux_density_dbw_m2`, `range_rate`, `doppler_shift_hz` | math |
 | `sun` | `unix_to_julian_date`, `gmst_rad`, `eci_to_ecef(_matrix)`, `ecef_to_eci`, `sun_position_eci/_ecef`, `sun_satellite_separation`, `is_sun_outage`, `sun_outage_windows`, `EclipseState`, `eclipse_state`, `in_cylindrical_shadow` | math |
-| `polygon` | `LonLat`, `Cap`, `Orientation`, `Polygon`, `MultiPolygon`, `lonlat_to_unit`, `unit_to_lonlat`, `ring_signed_area` | geodesic |
-| `polygon::boolean` | `BooleanOp`; `MultiPolygon::{boolean, intersection, union, difference, xor, dissolve, union_all, overlap_area_sr, coverage_fraction}` | planar, i_overlay |
+| `polygon` | `LonLat`, `Cap`, `Orientation`, `Polygon`, `MultiPolygon`, `lonlat_to_unit`, `unit_to_lonlat`, `ring_signed_area`, `MIN_DENSIFY_STEP_RAD`; re-exports `BooleanOp` | geodesic |
+| `polygon::boolean` | `BooleanOp`; `MultiPolygon::{boolean, intersection, union, difference, xor, dissolve, union_all, overlap_area_sr, coverage_fraction}`; `Polygon::{boolean, intersection, union, difference, xor}` | planar, i_overlay |
 | `polygon::antimeridian` | `to_rfc7946`, `LonLatPolygon`, `LonLatBox`, `bounding_box` | planar, i_overlay |
 | `polygon::planar` (private) | `signed_area`, `winding_number`, `push_window_offset`, `orient_shape` | — |
 | `geojson` | `EdgeInterpretation`, `ReadOptions`, `WriteOptions`, `parse_str`, `parse_value`, `to_geometry`, `to_feature`, `to_string`, `to_lonlat_polygons` | antimeridian, serde_json |
-| `batch` | `geodetic_to_ecef_batch`, `ecef_to_geodetic_batch`, `look_angles_batch`, `look_angles_into`, `scan_angles_batch`, `points_in_beam`, `contains_batch`; `par::*` | all above, rayon (opt.) |
+| `batch` | allocating: `geodetic_to_ecef_batch`, `ecef_to_geodetic_batch`, `look_angles_batch`, `scan_angles_batch`, `points_in_beam`, `contains_batch`; into a caller buffer: `geodetic_to_ecef_into`, `ecef_to_geodetic_into`, `look_angles_into`, `scan_angles_into`, `points_in_beam_into`, `contains_into`; `par::*` | all above, rayon (opt.) |
 
 ## 3. Data Model
 
@@ -53,7 +56,7 @@ There is no persistence. The core value types:
 | `SatelliteFrame` | `position`, `rot` (rows body X, Y, Z in ECEF) | `rot` is orthonormal; Z is the boresight / nadir |
 | `ScanAngles` | `theta_rad`, `phi_rad`, `u`, `v`, `tilt_x_rad`, `tilt_y_rad` | all describe the same unit direction |
 | `Cap` | `center` (unit), `radius_rad` ∈ [0, π] | — |
-| `Polygon` | `rings: Vec<Vec<Vec3>>` (private), `cap`, `small`, `inside_ref` | ring 0 is the exterior (CCW from outside), the others are holes (CW); rings are open with ≥ 3 distinct vertices; `inside_ref` lies inside the polygon |
+| `Polygon` | `rings: Vec<Vec<Vec3>>` (private), `cap`, `small`, `inside_ref` | ring 0 is the exterior (CCW from outside), the others are holes (CW); rings are open with ≥ 3 distinct vertices; each hole lies inside the exterior (checked with one sample point per hole for user input); `inside_ref` lies inside the polygon |
 | `MultiPolygon` | `polygons: Vec<Polygon>` | members assumed non-overlapping (use `dissolve` otherwise) |
 | `LonLatBox` | `west, south, east, north` (degrees) | `west > east` when crossing ±180° |
 
@@ -85,11 +88,21 @@ let json = geometry_r::geojson::to_string(&a, &Default::default()); // MultiPoly
   polygon), `FeatureCollection`, and `GeometryCollection` with polygonal
   members.
 - Positions may carry a third value (altitude), which is ignored.
-- Any other type returns `GeoError::GeoJson`.
+- A position with a latitude outside [−90°, 90°] returns
+  `GeoError::InvalidCoordinate`, checked before any densification.
+- Any other type returns `GeoError::GeoJson`. Nesting deeper than
+  serde_json's limit (128 levels) is also a `GeoJson` error.
 
 **GeoJSON output:**
 - A `Polygon` when there is exactly one part, otherwise a `MultiPolygon`.
 - Closed rings, exterior counter-clockwise.
+- `WriteOptions::densify_deg`: `None`, zero, negative or NaN means no
+  densification; positive steps below `MIN_DENSIFY_STEP_RAD` (about 6 mm on
+  the Earth) are raised to it.
+
+**Batch APIs:** each `*_into` function checks that the output buffer has the
+same length as the input (`GeoError::InvalidArgument` otherwise) and writes
+in place, so a host can reuse one buffer for every epoch.
 
 ## 5. Key Flows
 
@@ -117,7 +130,8 @@ let json = geometry_r::geojson::to_string(&a, &Default::default()); // MultiPoly
    Then `dissolve_seams` merges the pieces if they fit in one chart.
 
 **Error paths:** none. Booleans are infallible. Degenerate output pieces are
-dropped.
+dropped. `Polygon`'s convenience methods share the same code path
+(`boolean_sets`) on borrowed operands, so they do not clone them.
 
 ### RFC 7946 output
 
@@ -134,6 +148,25 @@ dropped.
    4. `orient_shape`.
    5. `Restorer::restore` re-inserts collinear vertices.
    6. Snap to ±180 / ±90.
+
+### Polygon construction
+
+`Polygon::from_unit_rings` (and `from_lonlat`, which validates degrees
+first):
+1. Normalise every vertex; reject zero or non-finite vectors
+   (`InvalidCoordinate`).
+2. `clean_ring`: drop closing and consecutive duplicates and spikes; fewer
+   than 3 vertices left is `DegeneratePolygon`.
+3. With `SmallestArea`, reverse rings so that the exterior bounds the smaller
+   region and each hole cuts out the smaller region.
+4. `build`: bounding cap (Bădoiu–Clarkson over the exterior) and the
+   interior reference point (just left of the longest exterior edge).
+5. Reject a hole whose interior sample point (just right of its longest
+   edge) is outside the exterior ring (`DegeneratePolygon`). This also
+   catches rings given in the wrong order.
+
+Boolean results go through `build` directly: they are valid by construction
+(a property test rebuilds them through step 5).
 
 ### Coverage contour
 
@@ -159,16 +192,27 @@ Per-call options are plain structs: `geojson::ReadOptions`, `WriteOptions` and
 |---|---|
 | Build | `cargo build --release` |
 | Format / lint | `make fmt`, `make lint` (clippy `-D warnings`) |
-| Tests | `make test` (unit + `tests/scenarios.rs` + doctests) |
+| Tests | `make test`: unit tests, `tests/scenarios.rs` (end-to-end), `tests/properties.rs` (random-input properties), `tests/robustness.rs` (bad input, thread safety), and doctests (rustdoc, README, this document) |
 | Coverage | `make cov` (needs `llvm-tools-preview` and `cargo-llvm-cov`) |
 | Benchmarks | `make bench` |
 | API docs | `make docs` (also runs the doc checks) |
 | Everything | `make check` |
 | CI | GitHub Actions (`.github/workflows/ci.yml`): every PR and push to `main` runs lint, tests and docs on latest stable, tests on the MSRV (1.88), `cargo audit` and coverage |
 
-**Deploy:** the host adds the crate as a Cargo dependency, from a local path
-or from git (`https://github.com/Pierre-Penven/geometry-r`). It is not
-published to a registry. TODO: verify the long-term distribution channel.
+**Deploy:** the crate is published on crates.io as `geometry_r`
+(<https://crates.io/crates/geometry_r>), with API docs on docs.rs. Hosts add
+it with `cargo add geometry_r`.
+
+**Release process:**
+1. Update `CHANGELOG.md` and bump `version` in `Cargo.toml` (semantic
+   versioning; before 1.0 a minor bump may break the API).
+2. Open a PR and merge it once CI is green.
+3. From an up-to-date `main`, run `cargo publish --dry-run`, then
+   `cargo publish`.
+4. Tag the release: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+
+A published version is permanent. A broken release can be hidden from new
+dependents with `cargo yank --version X.Y.Z`, but never deleted.
 
 ## 8. Operations
 
@@ -177,9 +221,9 @@ owns those. Failure modes surface as `GeoError` values:
 
 | Error | Typical cause | Fix |
 |---|---|---|
-| `InvalidCoordinate` | latitude outside ±90°, NaN or ∞ | Validate or clean the input |
-| `InvalidArgument` | bad parameter (n < 3, beam angle out of range, empty mask, degenerate frame) | Fix the call |
-| `DegeneratePolygon` | a ring with fewer than 3 distinct vertices after cleaning | Drop or repair the ring |
+| `InvalidCoordinate` | latitude outside ±90°, NaN or ∞ (also in GeoJSON positions) | Validate or clean the input |
+| `InvalidArgument` | bad parameter (n < 3, beam angle out of range, empty mask, degenerate frame, non-finite position, time span or step, buffer length mismatch) | Fix the call |
+| `DegeneratePolygon` | a ring with fewer than 3 distinct vertices after cleaning, or a hole outside the exterior | Drop or repair the ring; check the ring order (exterior first) |
 | `NoConvergence` | Vincenty inverse for nearly antipodal points | Use `geodesic_distance` (sphere fallback) |
 | `NoIntersection` | the boresight or scan ray misses the Earth | Check pointing; expected past the limb |
 | `GeoJson` | malformed JSON or a non-polygonal geometry | Fix the input |
@@ -188,10 +232,22 @@ owns those. Failure modes surface as `GeoError` values:
 
 - `unsafe_code = "forbid"`. No I/O, no network, no file system access.
 - Inputs are validated at the boundary: finite numbers, latitude range,
-  GeoJSON structure.
-- Resource use grows linearly with input size (vertex counts). The library
-  sets no hard limits. Hosts that accept untrusted GeoJSON should cap the
-  payload size and vertex count before parsing.
+  GeoJSON structure, polygon rings, time spans.
+- Bad input (non-finite or out-of-range values, malformed GeoJSON) gets a
+  typed error; it cannot make the library panic, loop forever or allocate
+  without bound:
+  - GeoJSON positions are validated before lon/lat densification, so the
+    vertices added per edge are bounded by (360° + 180°) / step.
+  - `Polygon::densify` refuses steps below `MIN_DENSIFY_STEP_RAD`.
+  - `sun_outage_windows` refuses non-finite bounds and steps too small to
+    advance time.
+  - `tests/robustness.rs` checks these properties, including GeoJSON
+    truncated at every byte and with every number replaced by extreme
+    values.
+- Resource use still grows linearly with input size (vertex counts) and
+  with caller-chosen parameters (densification steps, time steps). The
+  library sets no hard limits on input size. Hosts that accept untrusted
+  GeoJSON should cap the payload size before parsing.
 - Dependencies: `i_overlay`, `serde_json`, `thiserror`, and optionally
   `rayon`. Run `cargo audit` (`make audit`, also in CI) to check them
   against the RustSec database. The last audit (2026-11-06, after the move
@@ -203,6 +259,10 @@ owns those. Failure modes surface as `GeoError` values:
 
 - Results larger than a hemisphere from the cube path keep seams along cube
   edges. Area and membership are correct.
+- Hole validation samples one point per hole: a hole that only partly
+  overlaps the exterior is not detected.
+- Satellite-geometry conveniences use WGS-84 only
+  ([ADR 0006](adr/0006-wgs-84-as-the-working-ellipsoid-for-satellite-geometry.md)).
 - The polygon model is spherical (geodetic latitude treated as spherical).
   Areas use the authalic radius.
 - Planar snapping:
